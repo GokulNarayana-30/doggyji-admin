@@ -43,7 +43,6 @@
     document.title = `STAGING · ${document.title}`;
     document.documentElement.dataset.env = 'staging';
   }
-  const LIST_LIMIT = 300;
 
   // An invite or password-reset link lands here with its type in the URL
   // hash. Read it before the Supabase client consumes the hash.
@@ -144,6 +143,27 @@
     return { rows: data || [], total: count ?? 0 };
   }
 
+  /**
+   * One page of a queue with its tab counts. `search`, when given, narrows
+   * the page and every count to what the search box matches.
+   */
+  async function queuePage(table, view, statuses, column = 'status', fields = '*', special = null, search = null) {
+    const filter = (query, status) => {
+      const q2 = search ? search(query) : query;
+      if (status === 'all') return q2;
+      return special ? special(q2, status) : q2.eq(column, status);
+    };
+    const { status, page } = state[view];
+    const base = sb.from(table).select(fields, { count: 'exact' });
+    const [result, totals] = await Promise.all([
+      pageOf(filter(base, status).order('created_at', { ascending: false }).order('id'), page),
+      Promise.all(statuses.filter(key => key !== status).map(async key =>
+        [key, await countOf(table, query => filter(query, key))])),
+    ]);
+    return { rows: result.rows, counts: { ...Object.fromEntries(totals), [status]: result.total },
+      pager: pagerHtml(view, page, result.total) };
+  }
+
   function pagerHtml(view, page, total, size = PAGE_SIZE) {
     if (!total) return '';
     const pages = Math.max(1, Math.ceil(total / size));
@@ -165,8 +185,41 @@
 
   const badge = (text, tone = 'slate') => `<span class="badge b-${tone}">${esc(text)}</span>`;
 
+  /** A search box's text, safe inside a PostgREST or() filter. */
+  const searchTerm = (s) => String(s || '').replace(/[,()%*\\:"]/g, ' ').trim();
+  /** columns ILIKE %term% (any of them), for .or(). */
+  const ilikeAny = (columns, term) => columns.map((c) => `${c}.ilike.%${term}%`).join(',');
+
+  /** A search box for a list view, kept in state[view].q. */
+  const searchBox = (view, placeholder) =>
+    `<input class="input search" id="${esc(view)}Search" placeholder="${esc(placeholder)}" value="${esc(state[view].q || '')}" aria-label="${esc(placeholder)}">`;
+
+  /** Re-renders as the person types, keeping the cursor in the box. */
+  function wireSearch(view) {
+    const input = document.getElementById(`${view}Search`);
+    if (!input) return;
+    input.addEventListener('input', debounce(() => {
+      state[view].q = input.value;
+      state[view].page = 0;
+      renderCurrent().then(() => {
+        const again = document.getElementById(`${view}Search`);
+        if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+      });
+    }, 350));
+  }
+
+  /** The ids of profiles whose name, username, email or phone match. */
+  async function profileIdsMatching(term) {
+    if (!term) return [];
+    const { data } = await sb.from('profiles').select('id')
+      .or(ilikeAny(['full_name', 'username', 'email', 'phone'], term)).limit(200);
+    return (data || []).map((r) => r.id);
+  }
+
   // A Lost & Found alert drops out of the app after 14 days (lost_pets_near).
   const LOST_LIVE_MS = 14 * 24 * 3600 * 1000;
+  // As admin-action's cancelRequestStale: Shopify cancels in seconds.
+  const CANCEL_STALE_MS = 15 * 60 * 1000;
 
   const STATUS_TONE = {
     open: 'red', reviewing: 'amber', actioned: 'green', dismissed: 'slate',
@@ -543,14 +596,16 @@
 
   // ── Modal ──────────────────────────────────────────────────────────────────
   let modalHandlers = {};
+  let modalOpener = null;
 
   function openModal({ title, subtitle = '', body, foot = '', wide = false, handlers = {} }) {
+    if (!$('#modalRoot').firstElementChild) modalOpener = document.activeElement;
     modalHandlers = handlers;
     $('#modalRoot').innerHTML = `
       <div class="modal-backdrop" data-backdrop>
-        <div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">
+        <div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="portalModalTitle" tabindex="-1">
           <div class="modal-head">
-            <div><h2>${esc(title)}</h2>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>
+            <div><h2 id="portalModalTitle">${esc(title)}</h2>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>
             <button class="icon-btn close" data-action="close-modal" aria-label="Close">✕</button>
           </div>
           <div class="modal-body">${body}</div>
@@ -558,12 +613,14 @@
         </div>
       </div>`;
     const first = $('#modalRoot .modal-body input, #modalRoot .modal-body select, #modalRoot .modal-body textarea');
-    if (first) first.focus();
+    (first || $('#modalRoot .modal')).focus();
     return $('#modalRoot .modal');
   }
 
   function closeModal() {
     $('#modalRoot').innerHTML = '';
+    if (modalOpener?.isConnected) modalOpener.focus();
+    modalOpener = null;
     modalHandlers = {};
     stopSupportPoll();
   }
@@ -572,6 +629,18 @@
     if (e.target.matches('[data-backdrop]')) closeModal();
   });
   document.addEventListener('keydown', (e) => {
+    const modal = $('#modalRoot .modal');
+    if (modal && e.key === 'Tab') {
+      const controls = [...modal.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]')]
+        .filter(el => !el.disabled && el.getClientRects().length);
+      const first = controls[0], last = controls.at(-1);
+      if (!first || !modal.contains(document.activeElement) ||
+          (e.shiftKey && [modal, first].includes(document.activeElement)) ||
+          (!e.shiftKey && document.activeElement === last)) {
+        e.preventDefault();
+        ((e.shiftKey ? last : first) || modal).focus();
+      }
+    }
     if (e.key === 'Escape' && $('#modalRoot').innerHTML) closeModal();
   });
 
@@ -581,8 +650,26 @@
    */
   function confirmBox({ title, message, confirmLabel = 'Confirm', tone = 'primary', field = null }) {
     return new Promise((resolve) => {
+      // The window this was asked from (an order, a report, a request). Cancel
+      // brings it back; it used to close it too, and staff lost their place.
+      const root = $('#modalRoot');
+      const parent = root.firstElementChild
+        ? { node: root.firstElementChild, handlers: modalHandlers, opener: modalOpener } : null;
       let done = false;
-      const finish = (v) => { if (!done) { done = true; closeModal(); resolve(v); } };
+      let observer = null;
+      const restoreParent = () => {
+        root.replaceChildren(parent.node);
+        modalHandlers = parent.handlers;
+        modalOpener = parent.opener;
+        (root.querySelector('.modal') || root).focus();
+      };
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        observer?.disconnect();
+        if (v == null && parent) restoreParent(); else closeModal();
+        resolve(v);
+      };
       openModal({
         title,
         body: `<p style="margin-bottom:${field ? 14 : 0}px">${esc(message)}</p>${field ? `
@@ -599,10 +686,16 @@
           },
         },
       });
-      const observer = new MutationObserver(() => {
-        if (!$('#modalRoot').innerHTML) { observer.disconnect(); if (!done) { done = true; resolve(null); } }
+      // Closed with ✕, Escape or a click outside: the same as Cancel.
+      observer = new MutationObserver(() => {
+        if (!root.firstElementChild && !done) {
+          done = true;
+          observer.disconnect();
+          if (parent) restoreParent();
+          resolve(null);
+        }
       });
-      observer.observe($('#modalRoot'), { childList: true });
+      observer.observe(root, { childList: true });
     });
   }
 
@@ -621,15 +714,18 @@
 
   // ── Views registry and router ──────────────────────────────────────────────
   const state = {
-    reports: { status: 'open' },
+    reports: { page: 0, status: 'open' },
     users: { filter: 'all', q: '', page: 0 },
-    providers: { status: 'pending' },
-    bookings: { status: 'all' },
-    directory: { kind: 'vet_clinics', status: 'pending' },
-    blood: { tab: 'requests', status: 'active' },
-    lost: { status: 'open' },
-    content: { tab: 'reviews' },
+    providers: { page: 0, status: 'pending' },
+    bookings: { page: 0, status: 'all', q: '' },
+    directory: { page: 0, kind: 'vet_clinics', status: 'pending', q: '' },
+    blood: { page: 0, tab: 'requests', status: 'active', q: '' },
+    lost: { page: 0, status: 'open' },
+    content: { tab: 'reviews', q: '', page: 0 },
+    announce: { page: 0, finished: false },
+    promote: { page: 0 },
     cities: { service: 'all' },
+    birthdays: { tab: '7' },
     orders: { q: '', source: 'all', page: 0, size: 100, range: 'all', from: '', to: '', status: '', sort: 'new' },
     support: { status: 'open', q: '', sort: 'new', page: 0 },
     audit: { result: 'all', q: '', from: '', to: '', page: 0 },
@@ -644,7 +740,7 @@
     { id: 'users', label: 'Users', icon: '👤', section: 'Trust & safety', perms: ['users.view', 'users.manage'],
       title: 'Users', subtitle: 'App accounts, their pets and their history' },
     { id: 'lost', label: 'Lost pets', icon: '🔎', section: 'Trust & safety', perms: ['reports.view', 'reports.manage'],
-      title: 'Lost pets', subtitle: 'Lost & Found alerts: each one reaches everyone in its city',
+      title: 'Lost pets', subtitle: 'Lost & Found alerts published in each city',
       count: () => countOf('lost_pet_alerts', (b) => b.eq('status', 'open').gt('created_at', new Date(Date.now() - LOST_LIVE_MS).toISOString())), soft: true },
     { id: 'content', label: 'Content review', icon: '🧹', section: 'Trust & safety', perms: ['reports.view', 'reports.manage'],
       title: 'Content review', subtitle: 'Reviews, Pet Moments, Pet Match pets and donor listings: remove one item without suspending the account' },
@@ -684,10 +780,16 @@
       title: 'Promotions', subtitle: 'Offers and products, posted in everyone’s Doggy Ji chat' },
     { id: 'banners', label: 'Home banners', icon: '🖼️', section: 'Content', perms: ['banners.manage'],
       title: 'Home banners', subtitle: 'The carousel at the top of the app’s home screen' },
-    { id: 'popups', label: 'Pop-ups', icon: '📣', section: 'Content', perms: ['banners.manage'],
+    { id: 'popups', label: 'Pop-ups', icon: '🪧', section: 'Content', perms: ['banners.manage'],
       title: 'Pop-ups', subtitle: 'A sale or event picture shown once when the app opens' },
     { id: 'announce', label: 'Notifications', icon: '📣', section: 'Content', perms: ['notifications.send'],
       title: 'Notifications', subtitle: 'Send an announcement: a push notification plus a message in the app’s inbox' },
+    { id: 'birthdays', label: 'Pet birthdays', icon: '🎂', section: 'Content', perms: ['notifications.send'],
+      title: 'Pet birthdays', subtitle: 'Pets with a birthday coming up: send their owners a birthday discount code',
+      // Pets in the next 7 days who can still get an offer.
+      count: async () => (await q(sb.rpc('portal_upcoming_birthdays', { p_days: 7 })))
+        .filter((r) => !r.offer_code && !r.suspended && r.offers_on).length,
+      soft: true },
     { id: 'orders', label: 'Orders', icon: '📦', section: 'Content', perms: ['orders.view', 'orders.manage'],
       title: 'Orders', subtitle: 'Shop orders synced from Shopify (read-only here)' },
     { id: 'staff', label: 'Staff & roles', icon: '👥', section: 'Administration', perms: ['employees.view', 'employees.manage'],
@@ -735,6 +837,13 @@
       location.replace(`#/${firstView()}`);
       return;
     }
+    const queue = new URLSearchParams(location.hash.split('?')[1]).get('queue');
+    if (queue === 'refunds' && id === 'orders') Object.assign(state.orders, { status: 'refund_due', source: 'all', range: 'all', q: '', page: 0 });
+    if (queue === 'cancels' && id === 'orders') Object.assign(state.orders, { status: 'cancel_pending', source: 'all', range: 'all', q: '', page: 0 });
+    if (queue === 'calls' && id === 'blood') Object.assign(state.blood, { tab: 'calls', status: 'open', page: 0 });
+    if (queue === 'sos' && id === 'blood') Object.assign(state.blood, { tab: 'requests', status: 'active', page: 0 });
+    if (queue === 'pending' && ['bookings','providers'].includes(id)) Object.assign(state[id], { status: 'pending', page: 0 });
+    if (queue === 'open' && id === 'reports') Object.assign(state.reports, {status: 'open', page: 0});
     currentView = view;
     document.body.classList.remove('nav-open');
     document.querySelectorAll('.nav-link').forEach((a) => a.classList.toggle('active', a.dataset.view === view.id));
@@ -744,19 +853,30 @@
     await renderCurrent();
   }
 
+  let renderedView = null;
+
   async function renderCurrent() {
     if (!currentView) return;
     const token = ++renderToken;
     const root = $('#view');
-    root.innerHTML = loadingHtml;
+    // Refreshing the same page (after an action, a filter or a search) keeps
+    // what is on screen, dimmed, and the scroll position. It used to swap in
+    // the loading skeleton, which jumped the page back to the top.
+    const again = renderedView === currentView.id && root.firstElementChild;
+    const scrollY = again ? window.scrollY : 0;
+    if (again) { root.classList.add('is-refreshing'); root.setAttribute('aria-busy', 'true'); } else root.innerHTML = loadingHtml;
     try {
       const html = await RENDER[currentView.id]();
       if (token !== renderToken) return; // a newer render started meanwhile
       root.innerHTML = html;
+      renderedView = currentView.id;
       AFTER[currentView.id]?.();
+      if (again) window.scrollTo(0, scrollY);
     } catch (e) {
       console.error(e);
-      if (token === renderToken) root.innerHTML = errorHtml(e);
+      if (token === renderToken) { root.innerHTML = errorHtml(e); renderedView = null; }
+    } finally {
+      if (token === renderToken) { root.classList.remove('is-refreshing'); root.removeAttribute('aria-busy'); }
     }
   }
 
@@ -789,6 +909,8 @@
       state[view][key] = value;
       if ('page' in state[view]) state[view].page = 0;
       if (view === 'directory' && key === 'kind') state.directory.status = 'pending';
+    if (view === 'blood' && key === 'tab') state.blood.q = '';
+    if (view === 'content' && key === 'tab') state.content.q = '';
       if (view === 'blood' && key === 'tab') state.blood.status = value === 'requests' ? 'active' : 'open';
       renderCurrent();
     },
@@ -842,6 +964,10 @@
     if (can('orders.view', 'orders.manage')) {
       jobs.orders = countOf('orders', (b) => b.gte('placed_at', week));
       jobs.refunds = countOf('orders', (b) => b.eq('cancel_refund_due', true));
+      // A cancellation Shopify hasn't confirmed in 15 minutes is stuck: the
+      // customer can't ask again until staff check it with Shopify.
+      jobs.stuckCancels = countOf('orders', (b) => b.not('cancel_requested_at', 'is', null).eq('status', 'placed')
+        .lt('cancel_requested_at', new Date(Date.now() - CANCEL_STALE_MS).toISOString()));
     }
     if (can('support.manage')) {
       jobs.support = countOf('support_threads', (b) => b.eq('status', 'open'));
@@ -863,31 +989,32 @@
       ? `<a class="metric ${n[k] > 0 && tone ? tone : ''}" href="#/${href}"><span class="metric-label">${icon} ${esc(label)}</span><span class="metric-value">${esc(num(k))}</span><span class="metric-sub">${esc(sub)}</span></a>`
       : '');
 
-    const listings = show('clinics') ? (n.clinics ?? 0) + (n.banks ?? 0) : null;
+    const listings = show('clinics') ? (n.clinics == null || n.banks == null ? null : n.clinics + n.banks) : null;
     const metrics = [
-      metric('sos', 'Active SOS', '🩸', 'blood', 'Open, not expired', 'alert'),
-      metric('calls', 'Call requests', '📞', 'blood', 'Waiting for the team', 'alert'),
-      metric('reports', 'Open reports', '🚩', 'reports', 'Not reviewed yet', 'warn'),
-      metric('providers', 'Pending providers', '🛡️', 'providers', 'Awaiting verification', 'warn'),
-      show('clinics') ? `<a class="metric ${listings > 0 ? 'warn' : ''}" href="#/directory"><span class="metric-label">🏥 Pending listings</span><span class="metric-value">${esc(listings)}</span><span class="metric-sub">Clinics and blood banks</span></a>` : '',
+      metric('sos', 'Active SOS', '🩸', 'blood?queue=sos', 'Open, not expired', 'alert'),
+      metric('calls', 'Call requests', '📞', 'blood?queue=calls', 'Waiting for the team', 'alert'),
+      metric('reports', 'Open reports', '🚩', 'reports?queue=open', 'Not reviewed yet', 'warn'),
+      metric('providers', 'Pending providers', '🛡️', 'providers?queue=pending', 'Awaiting verification', 'warn'),
+      show('clinics') ? `<a class="metric ${listings > 0 ? 'warn' : ''}" href="#/directory"><span class="metric-label">🏥 Pending listings</span><span class="metric-value">${esc(listings ?? '—')}</span><span class="metric-sub">Clinics and blood banks</span></a>` : '',
       metric('support', 'Awaiting our reply', '💬', 'support', n.supportOldest ? `Longest wait: ${ago(n.supportOldest).replace(' ago', '')}` : 'Customers writing to Doggy Ji', 'alert'),
-      metric('bookings', 'Pending bookings', '📅', 'bookings', 'Not confirmed yet', ''),
+      metric('bookings', 'Pending bookings', '📅', 'bookings?queue=pending', 'Not confirmed yet', ''),
       metric('users', 'Users', '👤', 'users', show('newUsers') ? `+${num('newUsers')} in the last 7 days` : '', ''),
       metric('orders', 'Orders (7 days)', '📦', 'orders', 'From Shopify', ''),
     ].join('');
 
     const attention = [
-      ['sos', '🩸', 'Active blood SOS requests', 'blood'],
-      ['calls', '📞', 'Donor call requests to handle', 'blood'],
-      ['reports', '🚩', 'User reports to review', 'reports'],
-      ['providers', '🛡️', 'Provider applications to verify', 'providers'],
+      ['sos', '🩸', 'Active blood SOS requests', 'blood?queue=sos'],
+      ['calls', '📞', 'Donor call requests to handle', 'blood?queue=calls'],
+      ['reports', '🚩', 'User reports to review', 'reports?queue=open'],
+      ['providers', '🛡️', 'Provider applications to verify', 'providers?queue=pending'],
       ['support', '💬', 'Customers waiting for a support reply', 'support'],
-      ['refunds', '💸', 'Orders cancelled in the app, waiting for a refund', 'orders'],
+      ['refunds', '💸', 'Orders cancelled in the app, waiting for a refund', 'orders?queue=refunds'],
+      ['stuckCancels', '⏳', 'Cancellations Shopify hasn\'t confirmed: check them with Shopify', 'orders?queue=cancels'],
     ].filter(([k]) => n[k] > 0);
     if (listings > 0) attention.push(['listings', '🏥', 'Clinic / blood bank listings to review', 'directory']);
 
     // A count that could not be read is not zero: say so instead of an all-clear.
-    const CHECKED = { sos: 'blood SOS', calls: 'call requests', reports: 'reports', providers: 'providers', clinics: 'clinic listings', banks: 'blood bank listings', support: 'support', refunds: 'refunds due' };
+    const CHECKED = { sos: 'blood SOS', calls: 'call requests', reports: 'reports', providers: 'providers', clinics: 'clinic listings', banks: 'blood bank listings', support: 'support', refunds: 'refunds due', stuckCancels: 'unconfirmed cancellations' };
     const unchecked = Object.keys(CHECKED).filter((k) => k in n && n[k] == null).map((k) => CHECKED[k]);
     const uncheckedHtml = unchecked.length
       ? `<p class="note" style="margin:0 16px 14px">⚠️ Could not check: ${esc(unchecked.join(', '))}. This list may be incomplete. Press Refresh to try again.</p>`
@@ -951,24 +1078,34 @@
       d.setDate(since.getDate() + i);
       return d;
     });
-    const key = (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-    const series = async (table, column, color, label, allowedNow) => {
+    const key = d => [d.getFullYear(), String(d.getMonth()+1).padStart(2,'0'), String(d.getDate()).padStart(2,'0')].join('-');
+    const unavailable = [];
+    const series = async (table, color, label, allowedNow) => {
       if (!allowedNow) return null;
-      const { data } = await sb.from(table).select(column).gte(column, since.toISOString()).limit(5000);
-      const byDay = {};
-      (data || []).forEach((r) => { const k = key(new Date(r[column])); byDay[k] = (byDay[k] || 0) + 1; });
+      const { data, error } = await sb.rpc('portal_activity', {
+        p_table: table, p_since: since.toISOString(), p_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      });
+      if (error) { unavailable.push(label); return null; }
+      const byDay = Object.fromEntries(data.map(row => [row.day, row.total]));
       // Monotone: whole-number daily counts must not overshoot between points.
       return { label, data: days.map((d) => byDay[key(d)] || 0), borderColor: color, backgroundColor: color, cubicInterpolationMode: 'monotone', pointRadius: 2 };
     };
     const datasets = (await Promise.all([
-      series('profiles', 'created_at', '#23C1C3', 'New users', can('users.view', 'users.manage')),
-      series('blood_requests', 'created_at', '#EF4444', 'SOS requests', can('blood.view', 'blood.manage', 'blood.contact')),
-      series('user_reports', 'created_at', '#F5A524', 'Reports', can('reports.view', 'reports.manage')),
-      series('pets', 'created_at', '#8B5CF6', 'Pets added', can('users.view', 'users.manage')),
-      series('service_bookings', 'created_at', '#3B82F6', 'Bookings', can('bookings.view', 'bookings.manage')),
-      series('orders', 'placed_at', '#10B981', 'Orders', can('orders.view', 'orders.manage')),
+      series('profiles', '#23C1C3', 'New users', can('users.view', 'users.manage')),
+      series('blood_requests', '#EF4444', 'SOS requests', can('blood.view', 'blood.manage', 'blood.contact')),
+      series('user_reports', '#F5A524', 'Reports', can('reports.view', 'reports.manage')),
+      series('pets', '#8B5CF6', 'Pets added', can('users.view', 'users.manage')),
+      series('service_bookings', '#3B82F6', 'Bookings', can('bookings.view', 'bookings.manage')),
+      series('orders', '#10B981', 'Orders', can('orders.view', 'orders.manage')),
     ])).filter(Boolean);
-    if (!document.getElementById('activityChart')) return;
+    if (!canvas.isConnected) return;
+    if (unavailable.length) {
+      const message = document.createElement('p');
+      message.setAttribute('role', 'status');
+      message.className = 'note';
+      message.textContent = 'Activity unavailable: ' + unavailable.join(', ') + '. Refresh to retry.';
+      canvas.parentElement.before(message);
+    }
     const dark = document.documentElement.dataset.theme === 'dark';
     const tick = dark ? '#A3B1C6' : '#475569';
     const grid = dark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.06)';
@@ -994,13 +1131,11 @@
   let reportPeople = {};
 
   RENDER.reports = async () => {
-    const rows = await q(sb.from('user_reports').select('*').order('created_at', { ascending: false }).limit(LIST_LIMIT));
+    const { rows, counts, pager } = await queuePage('user_reports', 'reports', ['all', 'open', 'reviewing', 'actioned', 'dismissed']);
     reportRows = rows;
     reportPeople = await profilesFor(rows.flatMap((r) => [r.reporter_id, r.reported_id]));
-    const counts = { all: rows.length };
-    rows.forEach((r) => { counts[r.status] = (counts[r.status] || 0) + 1; });
     const s = state.reports.status;
-    const list = s === 'all' ? rows : rows.filter((r) => r.status === s);
+    const list = rows;
     const tabs = tabsHtml('reports', 'status',
       [['open', 'Open'], ['reviewing', 'Reviewing'], ['actioned', 'Action taken'], ['dismissed', 'Dismissed'], ['all', 'All']], s, counts);
 
@@ -1016,7 +1151,7 @@
         </tr>`).join('')}</tbody></table></div>`
       : emptyHtml('🚩', s === 'open' ? 'No open reports' : 'Nothing here', s === 'open' ? 'Reports people file from chats, profiles and Pet Match show up here.' : 'No reports with this status.');
 
-    return `<div class="toolbar">${tabs}</div><div class="card">${table}</div>${rows.length >= LIST_LIMIT ? `<p class="note">Showing the latest ${LIST_LIMIT} reports.</p>` : ''}`;
+    return `<div class="toolbar">${tabs}</div><div class="card">${table}</div>${pager}`;
   };
 
   ACTIONS['open-report'] = async (id) => {
@@ -1046,7 +1181,8 @@
           ${r.reviewed_at ? `<div class="detail full"><div class="k">Reviewed</div><div class="v">${esc(r.reviewed_by || '')} · ${esc(fmtDateTime(r.reviewed_at))}${r.resolution ? `<div class="quote" style="margin-top:6px">${esc(r.resolution)}</div>` : ''}</div></div>` : ''}
         </div>
         ${manage && !closed ? `<div class="field" style="margin-top:16px"><label for="resolution">Resolution note</label>
-          <textarea class="textarea" id="resolution" placeholder="What was decided and why. Required for Action taken."></textarea></div>` : ''}`,
+          <textarea class="textarea" id="resolution" placeholder="What was decided and why. Required for Action taken."></textarea>
+          <span class="hint">Staff only. When you close the report (Action taken or Dismiss), the person who reported is told it was reviewed, never what was done.</span></div>` : ''}`,
       foot: `
         ${can('users.view', 'users.manage') && r.reported_id !== 'deleted-user' ? `<button class="btn btn-ghost left" data-action="m" data-id="user">View user</button>` : ''}
         ${can('users.manage') && !suspended && r.reported_id !== 'deleted-user' ? `<button class="btn btn-danger-outline" data-action="m" data-id="suspend">Suspend user</button>` : ''}
@@ -1065,9 +1201,12 @@
           });
           if (reason == null) return;
           await busy(btn, async () => {
-            await act('user.suspend', r.reported_id, { reason });
-            await act('report.update', r.id, { status: 'actioned', resolution: `Account suspended: ${reason}` });
-            toast('Account suspended and report closed.', 'success');
+            // One call: the server suspends and then closes this report. Two
+            // calls left the report open when the second one failed.
+            const result = await act('user.suspend', r.reported_id, { reason, report_id: r.id });
+            const closed = result?.report?.closed;
+            toast(closed ? 'Account suspended and report closed.' : 'Account suspended. Close the report with Action taken.', closed ? 'success' : 'warning');
+            closeModal();
             renderCurrent(); refreshCounts();
           });
         },
@@ -1099,13 +1238,16 @@
   const lostShown = (r) => (r.status === 'open' && Date.now() - new Date(r.created_at).getTime() > LOST_LIVE_MS ? 'expired' : r.status);
 
   RENDER.lost = async () => {
-    const rows = await q(sb.from('lost_pet_alerts').select('*').order('created_at', { ascending: false }).limit(LIST_LIMIT));
+    const { rows, counts, pager } = await queuePage('lost_pet_alerts', 'lost', ['all', 'open', 'found', 'closed', 'expired'], 'status', '*', (query, status) => {
+      const cutoff = new Date(Date.now() - LOST_LIVE_MS).toISOString();
+      if (status === 'expired') return query.eq('status', 'open').lt('created_at', cutoff);
+      if (status === 'open') return query.eq('status', 'open').gte('created_at', cutoff);
+      return query.eq('status', status);
+    });
     lostRows = rows;
     lostPeople = await profilesFor(rows.map((r) => r.user_id));
-    const counts = { all: rows.length };
-    rows.forEach((r) => { counts[lostShown(r)] = (counts[lostShown(r)] || 0) + 1; });
     const s = state.lost.status;
-    const list = s === 'all' ? rows : rows.filter((r) => lostShown(r) === s);
+    const list = rows;
 
     const table = list.length ? `<div class="table-wrap"><table class="table"><thead><tr>
       <th>Pet</th><th>Last seen</th><th class="hide-sm">Owner</th><th>Alerted</th><th>Reported</th><th>Status</th><th></th></tr></thead><tbody>
@@ -1121,7 +1263,7 @@
       : emptyHtml('🔎', s === 'open' ? 'No open alerts' : 'Nothing here', 'Pets reported lost in the app appear here.');
 
     return `<div class="toolbar">${tabsHtml('lost', 'status', [['open', 'Open'], ['found', 'Found'], ['closed', 'Closed'], ['expired', 'Expired'], ['all', 'All']], s, counts)}</div>
-      <div class="card">${table}</div>
+      <div class="card">${table}</div>${pager}
       <p class="note">An alert is shown in the app for 14 days. Close one that is fake, offensive or a duplicate; the owner can report again (3 reports per account in 30 days).</p>`;
   };
 
@@ -1149,7 +1291,7 @@
       handlers: {
         user: () => { closeModal(); openUser(r.user_id); },
         close: async (btn) => {
-          const reason = await confirmBox({ title: 'Close this alert?', message: 'It leaves Lost & Found for everyone. Use this for fake, offensive or duplicate alerts.', confirmLabel: 'Close alert', tone: 'danger', field: { label: 'Reason', required: true } });
+          const reason = await confirmBox({ title: 'Close this alert?', message: 'It leaves Lost & Found for everyone. Use this for fake, offensive or duplicate alerts. The owner gets a notification with your reason.', confirmLabel: 'Close alert', tone: 'danger', field: { label: 'Reason (the owner sees this)', required: true } });
           if (reason == null) return;
           await busy(btn, async () => {
             await act('lost_pet.close', r.id, { reason });
@@ -1183,14 +1325,22 @@
     ? `<button class="btn ${outline} btn-sm" data-action="content-act" data-id="${esc(`${action}|${id}`)}">${esc(label)}</button>` : '');
 
   RENDER.content = async () => {
-    const canDonors = can('blood.contact', 'blood.manage');
+    // Shown to everyone who can remove a donor listing (as admin-action allows).
+    const canDonors = can('reports.manage', 'blood.manage');
     const tabs = [['reviews', 'Reviews'], ['moments', 'Pet Moments'], ['pets', 'Pet Match pets'], ...(canDonors ? [['donors', 'Donor listings']] : [])];
     const tab = tabs.some(([t]) => t === state.content.tab) ? state.content.tab : 'reviews';
+    const term = searchTerm(state.content.q);
+    const page = state.content.page || 0;
+    // Every item can be reached a page at a time, and searched; the list
+    // used to stop at the newest 300 with no way past them.
+    const paged = async (query, columns) => pageOf(term ? query.or(ilikeAny(columns, term)) : query, page);
     let table = '';
+    let total = 0;
 
     if (tab === 'reviews') {
-      const rows = await q(sb.from('provider_reviews').select('id, provider_id, user_id, rating, comment, created_at')
-        .order('created_at', { ascending: false }).limit(LIST_LIMIT));
+      const res = await paged(sb.from('provider_reviews').select('id, provider_id, user_id, rating, comment, created_at', { count: 'exact' })
+        .order('created_at', { ascending: false }).order('id'), ['comment']);
+      const rows = res.rows; total = res.total;
       const people = await profilesFor(rows.map((r) => r.user_id));
       const providers = {};
       const ids = [...new Set(rows.map((r) => r.provider_id).filter(Boolean))];
@@ -1211,8 +1361,9 @@
     }
 
     if (tab === 'moments') {
-      const rows = await q(sb.from('moments').select('id, user_id, photo_url, caption, created_at')
-        .order('created_at', { ascending: false }).limit(LIST_LIMIT));
+      const res = await paged(sb.from('moments').select('id, user_id, photo_url, caption, created_at', { count: 'exact' })
+        .order('created_at', { ascending: false }).order('id'), ['caption']);
+      const rows = res.rows; total = res.total;
       const people = await profilesFor(rows.map((r) => r.user_id));
       table = rows.length ? `<div class="table-wrap"><table class="table"><thead><tr>
         <th>Picture</th><th>Caption</th><th>By</th><th>When</th><th></th></tr></thead><tbody>
@@ -1226,11 +1377,12 @@
     }
 
     if (tab === 'pets') {
-      const [rows, hides] = await Promise.all([
-        q(sb.from('pet_matches').select('pet_id, user_id, name, species, breed, owner_city, avatar_url, bio, is_pet_match_enabled, updated_at')
-          .order('updated_at', { ascending: false }).limit(LIST_LIMIT)),
+      const [res, hides] = await Promise.all([
+        paged(sb.from('pet_matches').select('pet_id, user_id, name, species, breed, owner_city, avatar_url, bio, is_pet_match_enabled, updated_at', { count: 'exact' })
+          .order('updated_at', { ascending: false }).order('pet_id'), ['name', 'breed', 'owner_city', 'bio']),
         q(sb.from('pet_match_staff_hides').select('pet_id, reason')),
       ]);
+      const rows = res.rows; total = res.total;
       const held = Object.fromEntries(hides.map((h) => [h.pet_id, h.reason]));
       const people = await profilesFor(rows.map((r) => r.user_id));
       table = rows.length ? `<div class="table-wrap"><table class="table"><thead><tr>
@@ -1245,8 +1397,9 @@
     }
 
     if (tab === 'donors') {
-      const rows = await q(sb.from('blood_donors').select('id, user_id, pet_name, species, breed, blood_group, city, is_available, created_at')
-        .order('created_at', { ascending: false }).limit(LIST_LIMIT));
+      const res = await paged(sb.from('blood_donors').select('id, user_id, pet_name, species, breed, blood_group, city, is_available, created_at', { count: 'exact' })
+        .order('created_at', { ascending: false }).order('id'), ['pet_name', 'breed', 'blood_group', 'city']);
+      const rows = res.rows; total = res.total;
       const people = await profilesFor(rows.map((r) => r.user_id));
       table = rows.length ? `<div class="table-wrap"><table class="table"><thead><tr>
         <th>Pet</th><th>Blood group</th><th>City</th><th class="hide-sm">Owner</th><th>Listed</th><th></th></tr></thead><tbody>
@@ -1260,10 +1413,12 @@
         : emptyHtml('🩸', 'No donor listings yet', 'Pets registered as blood donors appear here.');
     }
 
-    return `<div class="toolbar">${tabsHtml('content', 'tab', tabs, tab)}</div>
-      <div class="card">${table}</div>
-      <p class="note">The newest ${LIST_LIMIT} are shown. Removing one item needs a reason, tells its owner, and is written to the audit log. For someone who keeps posting things like this, suspend the account from Users.</p>`;
+    const searchFor = { reviews: 'Search what they wrote', moments: 'Search captions', pets: 'Search name, breed, city or description', donors: 'Search pet, blood group or city' }[tab];
+    return `<div class="toolbar">${tabsHtml('content', 'tab', tabs, tab)}<span class="grow"></span>${searchBox('content', searchFor)}</div>
+      <div class="card">${term && !total ? emptyHtml('🔎', 'Nothing matches', 'Try other words.') : table}</div>${pagerHtml('content', page, total)}
+      <p class="note">Newest first. Removing one item needs a reason, tells its owner, and is written to the audit log. For someone who keeps posting things like this, suspend the account from Users.</p>`;
   };
+  AFTER.content = () => wireSearch('content');
 
   ACTIONS['content-act'] = async (id, el) => {
     const [action, target] = id.split('|');
@@ -1289,28 +1444,17 @@
     blood_banks: { label: 'Blood banks', one: 'blood bank', table: 'blood_banks', status: 'verification_status' },
     pet_services: { label: 'Pet care providers', one: 'pet care provider', table: 'service_providers', status: 'verification_status' },
   };
-  const cityKey = (c) => String(c || '').trim().toLowerCase();
   let cityGroups = [];
 
   RENDER.cities = async () => {
-    const rows = await q(sb.from('service_interest').select('service, city, notified_at, created_at')
-      .order('created_at', { ascending: false }).limit(5000));
-    // What each city already has, so nobody is told about an empty list.
-    const listed = {};
-    await Promise.all(Object.entries(INTEREST).map(async ([service, t]) => {
-      const { data } = await sb.from(t.table).select('city').eq(t.status, 'approved').limit(5000);
-      listed[service] = {};
-      (data || []).forEach((x) => { const k = cityKey(x.city); if (k) listed[service][k] = (listed[service][k] || 0) + 1; });
-    }));
-    const groups = {};
-    rows.forEach((r) => {
-      const k = `${r.service}|${cityKey(r.city)}`;
-      const g = groups[k] || (groups[k] = { service: r.service, city: r.city, asked: 0, waiting: 0, last: r.created_at });
-      g.asked += 1;
-      if (!r.notified_at) g.waiting += 1;
-    });
-    cityGroups = Object.values(groups).map((g) => ({ ...g, listed: listed[g.service]?.[cityKey(g.city)] || 0 }))
-      .sort((a, b) => b.waiting - a.waiting || b.asked - a.asked);
+    cityGroups = [];
+    const batchSize = 200;
+    for (let offset = 0; ; offset += batchSize) {
+      const batch = await q(sb.rpc('portal_city_totals').order('waiting', { ascending: false })
+        .order('asked', { ascending: false }).order('service').order('city').range(offset, offset + batchSize - 1));
+      cityGroups.push(...batch);
+      if (batch.length < batchSize) break;
+    }
     const counts = { all: cityGroups.length };
     cityGroups.forEach((g) => { counts[g.service] = (counts[g.service] || 0) + 1; });
     const s = state.cities.service;
@@ -1362,6 +1506,179 @@
         },
       },
     });
+  };
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // Pet birthdays: a birthday discount code for the owners
+  // ════════════════════════════════════════════════════════════════════════════
+  // Only real birthdays (picked in the app) are listed. The app already sends a
+  // greeting 5 days before and on the day; this offer is extra, once per pet
+  // per birthday (admin_send_birthday_offers, 20261205110000).
+  let birthdayRows = [];
+  const birthdayPicked = new Set();
+  const BIRTHDAY_TABS = [['7', 'Next 7 days'], ['14', 'Next 14 days'], ['30', 'Next 30 days'], ['sent', 'Sent']];
+  const BIRTHDAY_TITLE = '🎁 A birthday gift for {pet}';
+  const BIRTHDAY_BODY = '{pet} turns {age} soon! Celebrate with a treat from Doggy Ji: use code {code} at checkout for your birthday discount.';
+  const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  /** "Wed 9 Dec" for a 'YYYY-MM-DD' date, with no time-zone shift. */
+  function dayLabel(s) {
+    const [y, m, d] = String(s || '').split('-').map(Number);
+    if (!y || !m || !d) return '—';
+    return `${WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]} ${d} ${MONTHS[m - 1]}`;
+  }
+  const birthdayWhen = (days) => (days === 0 ? 'Today' : days === 1 ? 'Tomorrow' : `In ${days} days`);
+
+  /** Why a pet can't get an offer now, or '' when it can. */
+  const birthdayBlock = (r) => (r.offer_code ? 'sent' : r.suspended ? 'suspended' : !r.offers_on ? 'off' : '');
+
+  /** {pet}, {age} and {code} filled in, as the server does. */
+  const fillBirthday = (text, r, code) => String(text)
+    .replaceAll('{pet}', () => r.pet_name)
+    .replaceAll('{age}', () => String(r.turning))
+    .replaceAll('{code}', () => code);
+
+  function birthdayStatus(r) {
+    switch (birthdayBlock(r)) {
+      case 'sent': return `<span title="${esc(`${r.offer_sent_by || 'Staff'}, ${fmtDateTime(r.offer_sent_at)}`)}">${badge(`Sent ${r.offer_code}`, 'green')}</span>`;
+      case 'suspended': return badge('Suspended', 'red');
+      case 'off': return `<span title="The owner turned off News &amp; announcements">${badge('Offers off', 'slate')}</span>`;
+      default: return '<span class="cell-sub">Not sent</span>';
+    }
+  }
+
+  RENDER.birthdays = async () => {
+    const tab = state.birthdays.tab;
+    if (tab === 'sent') return birthdaysSentHtml();
+    birthdayRows = await q(sb.rpc('portal_upcoming_birthdays', { p_days: Number(tab) || 7 }));
+    // Keep only ticks for pets still on the list that can still get one.
+    const open = new Set(birthdayRows.filter((r) => !birthdayBlock(r)).map((r) => r.pet_id));
+    [...birthdayPicked].forEach((id) => { if (!open.has(id)) birthdayPicked.delete(id); });
+    const sendable = birthdayRows.filter((r) => !birthdayBlock(r)).length;
+
+    const table = birthdayRows.length ? `<div class="table-wrap"><table class="table" id="bdTable"><thead><tr>
+      <th style="width:36px"><input type="checkbox" id="bdAll" aria-label="Choose every pet that can get an offer" ${sendable ? '' : 'disabled'}></th>
+      <th>Pet</th><th>Owner</th><th>Birthday</th><th>Turns</th><th>Offer</th></tr></thead><tbody>
+      ${birthdayRows.map((r) => `<tr>
+        <td><input type="checkbox" class="bd-pick" data-pet="${esc(r.pet_id)}" aria-label="${esc(`Choose ${r.pet_name}`)}"
+          ${birthdayPicked.has(r.pet_id) ? 'checked' : ''} ${birthdayBlock(r) ? 'disabled' : ''}></td>
+        <td><div class="cell-main">${esc(r.pet_name)}</div><div class="cell-sub">${esc([titleCase(r.species), r.breed].filter(Boolean).join(' · '))}</div></td>
+        <td><div>${esc(r.owner_name || 'No name')}</div><div class="cell-sub">${esc(r.owner_city || '')}</div></td>
+        <td class="nowrap"><div>${esc(dayLabel(r.birthday))}</div><div class="cell-sub">${esc(birthdayWhen(r.days_until))}</div></td>
+        <td>${esc(r.turning)}</td>
+        <td>${birthdayStatus(r)}</td>
+      </tr>`).join('')}</tbody></table></div>`
+      : emptyHtml('🎂', 'No birthdays in these days', 'Only birthdays owners picked in the app appear here. A pet whose age was typed in has a guessed date and is never listed.');
+
+    return `<div class="toolbar">${tabsHtml('birthdays', 'tab', BIRTHDAY_TABS, tab, { [tab]: birthdayRows.length })}
+        <span class="grow"></span>
+        <button class="btn btn-primary" id="bdSend" data-action="birthday-send" ${birthdayPicked.size ? '' : 'disabled'}>${birthdayPicked.size ? `Send birthday offer to ${esc(birthdayPicked.size)}` : 'Send birthday offer'}</button>
+      </div>
+      <div class="card">${table}</div>
+      <p class="note">Create the discount code in Shopify first (Discounts → Create discount), then tick pets and press <strong>Send birthday offer</strong>. Each owner gets a notification and an inbox message with the code and a <strong>Copy code</strong> button; it opens the Shop. Each pet gets one offer per birthday. Owners who turned off News &amp; announcements, and suspended accounts, can't be chosen. The app also sends its own greeting 5 days before and on the day.</p>`;
+  };
+
+  async function birthdaysSentHtml() {
+    const rows = await q(sb.rpc('portal_birthday_offers', { p_limit: 200 }));
+    const table = rows.length ? `<div class="table-wrap"><table class="table"><thead><tr>
+      <th>Pet</th><th>Owner</th><th>Birthday</th><th>Code</th><th class="hide-sm">Sent by</th><th>Sent</th></tr></thead><tbody>
+      ${rows.map((r) => `<tr>
+        <td><div class="cell-main">${esc(r.pet_name)}</div><div class="cell-sub">${esc(r.title)}</div></td>
+        <td>${esc(r.owner_name || '—')}</td>
+        <td class="nowrap">${esc(dayLabel(r.birthday))}</td>
+        <td><code>${esc(r.code)}</code></td>
+        <td class="hide-sm">${esc(r.sent_by || '—')}</td>
+        <td class="nowrap" title="${esc(fmtDateTime(r.sent_at))}">${esc(ago(r.sent_at))}</td>
+      </tr>`).join('')}</tbody></table></div>`
+      : emptyHtml('🎁', 'No offers sent yet', 'Offers sent from the Next 7, 14 or 30 days lists appear here.');
+    return `<div class="toolbar">${tabsHtml('birthdays', 'tab', BIRTHDAY_TABS, 'sent', { sent: rows.length })}</div>
+      <div class="card">${table}</div>`;
+  }
+
+  function syncBirthdayPicks() {
+    const n = birthdayPicked.size;
+    const btn = document.getElementById('bdSend');
+    if (btn) {
+      btn.disabled = !n;
+      btn.textContent = n ? `Send birthday offer to ${n}` : 'Send birthday offer';
+    }
+    const all = document.getElementById('bdAll');
+    const boxes = [...document.querySelectorAll('#bdTable input.bd-pick:not(:disabled)')];
+    if (all) {
+      all.checked = boxes.length > 0 && boxes.every((c) => c.checked);
+      all.indeterminate = !all.checked && boxes.some((c) => c.checked);
+    }
+  }
+
+  // Checkboxes are wired here, not with data-action: the click dispatcher
+  // calls preventDefault, which would stop them ticking.
+  AFTER.birthdays = () => {
+    const table = document.getElementById('bdTable');
+    if (!table) return;
+    const pick = (box, on) => {
+      box.checked = on;
+      if (on) birthdayPicked.add(box.dataset.pet);
+      else birthdayPicked.delete(box.dataset.pet);
+    };
+    table.addEventListener('change', (e) => {
+      const box = e.target;
+      if (box.id === 'bdAll') {
+        table.querySelectorAll('input.bd-pick:not(:disabled)').forEach((c) => pick(c, box.checked));
+      } else if (box.classList.contains('bd-pick')) {
+        pick(box, box.checked);
+      } else {
+        return;
+      }
+      syncBirthdayPicks();
+    });
+    syncBirthdayPicks();
+  };
+
+  ACTIONS['birthday-send'] = () => {
+    const chosen = birthdayRows.filter((r) => birthdayPicked.has(r.pet_id) && !birthdayBlock(r));
+    if (!chosen.length) { toast('Tick at least one pet.', 'warning'); return; }
+    const owners = new Set(chosen.map((r) => r.user_id)).size;
+    const sample = chosen[0];
+    openModal({
+      title: `Birthday offer for ${chosen.length} ${chosen.length === 1 ? 'pet' : 'pets'}`,
+      subtitle: `${owners} ${owners === 1 ? 'owner gets' : 'owners get'} a notification and an inbox message`,
+      body: `
+        <div class="field"><label for="bdCode">Discount code, exactly as in Shopify *</label>
+          <input class="input" id="bdCode" maxlength="40" placeholder="e.g. BDAY10" autocomplete="off" spellcheck="false" style="text-transform:uppercase"></div>
+        <div class="field"><label for="bdTitle">Title *</label><input class="input" id="bdTitle" maxlength="120" value="${esc(BIRTHDAY_TITLE)}"></div>
+        <div class="field"><label for="bdBody">Message *</label><textarea class="textarea" id="bdBody" maxlength="400">${esc(BIRTHDAY_BODY)}</textarea>
+          <p class="note">{pet}, {age} and {code} become each pet’s name, the age it turns and the code. The message must show {code}.</p></div>
+        <div class="field"><label>What ${esc(sample.owner_name || 'the owner')} sees for ${esc(sample.pet_name)}</label>
+          <div class="card" id="bdPreview" style="padding:12px 14px" aria-live="polite"></div></div>
+        <label class="check"><input type="checkbox" id="bdMade"> The code is active in Shopify and works for these customers</label>`,
+      foot: `<button class="btn btn-ghost" data-action="close-modal">Cancel</button>
+             <button class="btn btn-primary" data-action="m" data-id="send">Send to ${esc(chosen.length)}</button>`,
+      handlers: {
+        send: async (btn) => {
+          const code = $('#bdCode').value.trim().toUpperCase();
+          const title = $('#bdTitle').value.trim();
+          const body = $('#bdBody').value.trim();
+          if (!/^[A-Z0-9_-]{3,40}$/.test(code)) { toast('Enter the code as it is in Shopify: 3 to 40 letters, digits, - or _.', 'warning'); return; }
+          if (!title || !body) { toast('Write a title and a message.', 'warning'); return; }
+          if (!body.includes('{code}')) { toast('Put {code} in the message, so it shows the code.', 'warning'); return; }
+          if (!$('#bdMade').checked) { toast('Create the code in Shopify first, then tick the box.', 'warning'); return; }
+          await busy(btn, async () => {
+            const r = (await act('birthday.send', code, { pet_ids: chosen.map((x) => x.pet_id), code, title, body })) || {};
+            closeModal();
+            birthdayPicked.clear();
+            toast(`${r.sent ?? 0} sent${r.skipped ? `, ${r.skipped} skipped (already sent, offers off or suspended)` : ''}.`, 'success');
+            renderCurrent(); refreshCounts();
+          });
+        },
+      },
+    });
+    const preview = () => {
+      const code = $('#bdCode').value.trim().toUpperCase() || 'CODE';
+      $('#bdPreview').innerHTML = `<div class="cell-main">${esc(fillBirthday($('#bdTitle').value, sample, code))}</div>
+        <div class="cell-sub" style="white-space:pre-wrap;margin-top:4px">${esc(fillBirthday($('#bdBody').value, sample, code))}</div>`;
+    };
+    ['bdCode', 'bdTitle', 'bdBody'].forEach((f) => document.getElementById(f).addEventListener('input', preview));
+    preview();
   };
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -1529,13 +1846,11 @@
   let providerPeople = {};
 
   RENDER.providers = async () => {
-    const rows = await q(sb.from('service_providers').select('*').order('created_at', { ascending: false }).limit(LIST_LIMIT));
+    const { rows, counts, pager } = await queuePage('service_providers', 'providers', ['all', 'pending', 'approved', 'rejected'], 'verification_status');
     providerRows = rows;
     providerPeople = await profilesFor(rows.map((p) => p.user_id));
-    const counts = { all: rows.length };
-    rows.forEach((p) => { counts[p.verification_status] = (counts[p.verification_status] || 0) + 1; });
     const s = state.providers.status;
-    const list = s === 'all' ? rows : rows.filter((p) => p.verification_status === s);
+    const list = rows;
     const tabs = tabsHtml('providers', 'status', [['pending', 'Pending'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['all', 'All']], s, counts);
 
     const table = list.length ? `<div class="table-wrap"><table class="table"><thead><tr>
@@ -1551,7 +1866,7 @@
       </tr>`).join('')}</tbody></table></div>`
       : emptyHtml('🛡️', s === 'pending' ? 'No applications waiting' : 'Nothing here', 'Service providers apply from the app’s Pet Services section.');
 
-    return `<div class="toolbar">${tabs}</div><div class="card">${table}</div>`;
+    return `<div class="toolbar">${tabs}</div><div class="card">${table}</div>${pager}`;
   };
 
   ACTIONS['open-provider'] = async (id) => {
@@ -1565,7 +1880,14 @@
     // Verifying needs approve, rejecting needs reject (as admin-action checks).
     const canVerifyDocs = can('providers.approve');
     const canRejectDocs = can('providers.reject');
-    const pricing = p.pricing && typeof p.pricing === 'object' ? Object.entries(p.pricing) : [];
+    // What bookings are charged at (provider_services), not the old pricing
+    // field the application form also fills: staff approved prices they had
+    // not seen.
+    const services = (await sb.from('provider_services').select('service_type, price_rate, unit, is_active')
+      .eq('provider_id', p.id).order('service_type')).data || [];
+    const pricesHtml = services.length
+      ? services.map((x) => `${esc(titleCase(x.service_type))}: <b>${esc(money(x.price_rate))}</b> ${esc(x.unit || '')}${x.is_active ? '' : ` ${badge('Off', 'slate')}`}`).join('<br>')
+      : '—';
 
     openModal({
       title: p.full_name || 'Provider',
@@ -1580,8 +1902,9 @@
           <div class="detail"><div class="k">Services</div><div class="v">${esc((p.service_types || []).map(titleCase).join(', ') || '—')}</div></div>
           <div class="detail"><div class="k">Pets accepted</div><div class="v">${esc((p.pets_accepted || []).map(titleCase).join(', ') || '—')}</div></div>
           <div class="detail"><div class="k">Claims (self-declared)</div><div class="v">${p.claimed_quiz_passed || p.safety_quiz_passed ? badge('Safety quiz', 'teal') : ''} ${p.claimed_police_verified || p.police_verified ? badge('Police verification', 'teal') : ''} ${!(p.claimed_quiz_passed || p.safety_quiz_passed || p.claimed_police_verified || p.police_verified) ? '—' : ''}</div></div>
-          <div class="detail"><div class="k">Pricing</div><div class="v">${pricing.length ? pricing.map(([k, v]) => `${esc(titleCase(k))}: ${esc(money(v))}`).join('<br>') : '—'}</div></div>
+          <div class="detail"><div class="k">Prices (what bookings charge)</div><div class="v">${pricesHtml}</div></div>
           ${p.bio ? `<div class="detail full"><div class="k">Bio</div><div class="quote">${esc(p.bio)}</div></div>` : ''}
+          ${p.rejection_reason ? `<div class="detail full"><div class="k">${p.verification_status === 'pending' ? 'Changes asked for' : 'Reason given'}</div><div class="quote">${esc(p.rejection_reason)}</div></div>` : ''}
         </div>
         <div class="section-title">KYC documents</div>
         ${docs == null ? '<p class="note" style="margin:0">Your role cannot open identity documents.</p>'
@@ -1602,10 +1925,10 @@
         ${can('providers.request_changes') && p.verification_status === 'pending' ? '<button class="btn btn-outline" data-action="m" data-id="changes">Request changes</button>' : ''}
         ${can('providers.approve') && p.verification_status !== 'approved' ? '<button class="btn btn-success" data-action="m" data-id="approve">Approve</button>' : ''}`,
       handlers: new Proxy({
-        approve: (btn) => decideProvider(btn, p, 'provider.approve', 'Approve this provider?', 'They appear in the app as a verified provider.', false),
-        reject: (btn) => decideProvider(btn, p, 'provider.reject', 'Reject this application?', 'They will not appear in the app. They see your reason in the app and can apply again after 5 days.', true),
-        changes: (btn) => decideProvider(btn, p, 'provider.request_changes', 'Ask for changes?', 'The application goes back to pending. Tell them what is missing (you will need to contact them directly).', true),
-        suspend: (btn) => decideProvider(btn, p, 'provider.suspend', 'Suspend this provider?', 'They are removed from the app’s provider directory and cannot apply again unless you approve them. They see your reason in the app.', true),
+        approve: (btn) => decideProvider(btn, p, 'provider.approve', 'Approve this provider?', 'They appear in the app as a verified provider, and get a notification.', false),
+        reject: (btn) => decideProvider(btn, p, 'provider.reject', 'Reject this application?', 'They will not appear in the app. They get a notification with your reason, and can apply again after 5 days.', true),
+        changes: (btn) => decideProvider(btn, p, 'provider.request_changes', 'Ask for changes?', 'The application goes back to pending. They get a notification with what you write here, and see it on their application until you decide.', true),
+        suspend: (btn) => decideProvider(btn, p, 'provider.suspend', 'Suspend this provider?', 'They are removed from the app’s provider directory and cannot apply again unless you approve them. They get a notification with your reason.', true),
       }, {
         get(target, key) {
           if (key in target) return target[key];
@@ -1622,12 +1945,16 @@
   async function decideProvider(btn, p, action, title, message, needReason) {
     const reason = await confirmBox({
       title, message, confirmLabel: 'Confirm', tone: action === 'provider.approve' ? 'success' : 'danger',
-      field: { label: needReason ? 'Reason' : 'Note (optional)', required: needReason, placeholder: needReason && /reject|suspend/.test(action) ? 'Shown to the provider in the app, and recorded in the audit log' : 'Recorded in the audit log' },
+      field: {
+        label: action === 'provider.request_changes' ? 'What should they change?' : needReason ? 'Reason' : 'Note to them (optional)',
+        required: needReason,
+        placeholder: action === 'provider.request_changes' ? 'e.g. Upload a clear photo of your ID card' : 'Sent to the provider, and recorded in the audit log',
+      },
     });
     if (reason == null) return;
     await busy(btn, async () => {
-      await act(action, p.id, { reason: reason || null });
-      toast('Provider updated.', 'success');
+      const r = await act(action, p.id, { reason: reason || null });
+      toast(r?.notified ? 'Provider updated and notified.' : 'Provider updated. They could not be notified.', r?.notified ? 'success' : 'warning');
       renderCurrent(); refreshCounts();
     });
   }
@@ -1663,9 +1990,21 @@
   let bookingRows = [];
 
   RENDER.bookings = async () => {
-    const rows = await q(sb.from('service_bookings')
-      .select('*, service_providers!provider_id ( full_name )')
-      .order('created_at', { ascending: false }).limit(LIST_LIMIT));
+    // Search: the customer (name, username, email or phone) or the provider's name.
+    const term = searchTerm(state.bookings.q);
+    let search = null;
+    if (term) {
+      const [customers, providers] = await Promise.all([
+        profileIdsMatching(term),
+        sb.from('service_providers').select('id').ilike('full_name', `%${term}%`).limit(200).then((r) => (r.data || []).map((x) => x.id)),
+      ]);
+      const parts = [];
+      if (customers.length) parts.push(`customer_id.in.(${customers.map((x) => `"${x}"`).join(',')})`);
+      if (providers.length) parts.push(`provider_id.in.(${providers.join(',')})`);
+      // Nobody matches: an impossible filter, so the list is empty.
+      search = (q2) => (parts.length ? q2.or(parts.join(',')) : q2.eq('id', '00000000-0000-0000-0000-000000000000'));
+    }
+    const { rows, counts, pager } = await queuePage('service_bookings', 'bookings', ['all', 'pending', 'confirmed', 'completed', 'cancelled'], 'status', '*, service_providers!provider_id ( full_name )', null, search);
     bookingRows = rows;
     const people = await profilesFor(rows.map((b) => b.customer_id));
     const petIds = [...new Set(rows.map((b) => b.pet_id).filter(Boolean))];
@@ -1674,10 +2013,8 @@
       const { data } = await sb.from('pets').select('id, name').in('id', petIds);
       (data || []).forEach((p) => { pets[p.id] = p.name; });
     }
-    const counts = { all: rows.length };
-    rows.forEach((b) => { counts[b.status] = (counts[b.status] || 0) + 1; });
     const s = state.bookings.status;
-    const list = s === 'all' ? rows : rows.filter((b) => b.status === s);
+    const list = rows;
     const tabs = tabsHtml('bookings', 'status',
       [['all', 'All'], ['pending', 'Pending'], ['confirmed', 'Confirmed'], ['completed', 'Completed'], ['cancelled', 'Cancelled']], s, counts);
 
@@ -1692,10 +2029,11 @@
         <td>${statusBadge(b.status)}</td>
         <td class="actions">${can('bookings.manage') && bookingMoves(b).length ? `<button class="btn btn-outline btn-sm" data-action="edit-booking" data-id="${esc(b.id)}">Change status</button>` : ''}</td>
       </tr>`).join('')}</tbody></table></div>`
-      : emptyHtml('📅', 'No bookings', 'Bookings made in the app’s Pet Services section appear here.');
+      : emptyHtml('📅', term ? 'No matching bookings' : 'No bookings', term ? 'Try another name, email or phone.' : 'Bookings made in the app’s Pet Services section appear here.');
 
-    return `<div class="toolbar">${tabs}</div><div class="card">${table}</div>`;
+    return `<div class="toolbar">${tabs}<span class="grow"></span>${searchBox('bookings', 'Search customer or provider')}</div><div class="card">${table}</div>${pager}`;
   };
+  AFTER.bookings = () => wireSearch('bookings');
 
   /**
    * What staff may change a booking to, mirroring admin-action: confirm only a
@@ -1704,7 +2042,7 @@
    * be changed.
    */
   function bookingMoves(b) {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     if (b.status === 'pending') return [['confirmed', 'Confirmed (the provider agreed)'], ['cancelled', 'Cancelled']];
     if (b.status === 'confirmed') {
       const moves = [['cancelled', 'Cancelled']];
@@ -1772,12 +2110,12 @@
 
   RENDER.directory = async () => {
     const { kind, status } = state.directory;
-    const rows = await q(sb.from(kind).select('*').order('created_at', { ascending: false }).limit(LIST_LIMIT));
+    const term = searchTerm(state.directory.q);
+    const { rows, counts, pager } = await queuePage(kind, 'directory', ['all', 'pending', 'approved', 'rejected'], 'verification_status', '*', null,
+      term ? (q2) => q2.or(ilikeAny(['name', 'city', 'address', 'phone'], term)) : null);
     directoryRows = rows;
     const people = await profilesFor(rows.map((r) => r.submitted_by));
-    const counts = { all: rows.length };
-    rows.forEach((r) => { counts[r.verification_status] = (counts[r.verification_status] || 0) + 1; });
-    const list = status === 'all' ? rows : rows.filter((r) => r.verification_status === status);
+    const list = rows;
     const isClinic = kind === 'vet_clinics';
     const approve = can('clinics.approve');
 
@@ -1805,9 +2143,11 @@
         <span class="grow"></span>
         ${tabsHtml('directory', 'status', [['pending', 'Pending'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['all', 'All']], status, counts)}
         ${approve ? `<button class="btn btn-primary" data-action="edit-listing" data-id="new">+ Add ${isClinic ? 'clinic' : 'blood bank'}</button>` : ''}
-      </div><div class="card">${table}</div>
+      </div><div class="toolbar">${searchBox('directory', 'Search name, city, address or phone')}</div><div class="card">${table}</div>${pager}
       <p class="note">Approved listings are shown to everyone in the app; pending and rejected ones only to the person who submitted them. Listings added here are approved straight away.</p>`;
   };
+
+  AFTER.directory = () => wireSearch('directory');
 
   // The app's lists (vet_specialties.dart, blood_types.dart, Cities.popular):
   // the app filters on exact values, so the form offers only these.
@@ -1900,14 +2240,15 @@
   ACTIONS['delete-listing'] = async (id, btn) => {
     const r = directoryRows.find((x) => x.id === id);
     if (!r) return;
-    const ok = await confirmBox({
+    const reason = await confirmBox({
       title: `Remove “${r.name}”?`,
-      message: 'It is deleted for good and disappears from the app. To hide it for now instead, use Reject.',
+      message: `It is deleted for good and disappears from the app. To hide it for now instead, use Reject.${r.submitted_by ? ' The person who sent it in is told, with your reason.' : ''}`,
       confirmLabel: 'Remove', tone: 'danger',
+      field: { label: 'Reason', required: true, placeholder: 'e.g. The clinic has closed' },
     });
-    if (ok == null) return;
+    if (reason == null) return;
     await busy(btn, async () => {
-      await act('directory.delete', id, { kind: state.directory.kind });
+      await act('directory.delete', id, { kind: state.directory.kind, reason });
       toast('Listing removed.', 'success');
       renderCurrent(); refreshCounts();
     });
@@ -1917,15 +2258,19 @@
     const [rowId, status] = id.split('|');
     const r = directoryRows.find((x) => x.id === rowId);
     if (!r) return;
-    const ok = await confirmBox({
+    const told = r.submitted_by ? ' The person who sent it in gets a notification.' : '';
+    const reason = await confirmBox({
       title: `${status === 'approved' ? 'Approve' : 'Reject'} “${r.name}”?`,
-      message: status === 'approved' ? 'It becomes visible to everyone in the app.' : 'It is hidden from the app.',
+      message: (status === 'approved' ? 'It becomes visible to everyone in the app.' : 'It is hidden from the app.') + told,
       confirmLabel: status === 'approved' ? 'Approve' : 'Reject',
       tone: status === 'approved' ? 'success' : 'danger',
+      field: status === 'approved'
+        ? { label: 'Note to them (optional)', required: false, placeholder: 'e.g. Thanks, we added the phone number too' }
+        : { label: 'Reason', required: true, placeholder: 'e.g. We could not find this clinic on Maps' },
     });
-    if (ok == null) return;
+    if (reason == null) return;
     await busy(btn, async () => {
-      await act('directory.set_status', rowId, { kind: state.directory.kind, status });
+      await act('directory.set_status', rowId, { kind: state.directory.kind, status, reason: reason || null });
       toast('Listing updated.', 'success');
       renderCurrent(); refreshCounts();
     });
@@ -1936,6 +2281,8 @@
   // ════════════════════════════════════════════════════════════════════════════
   let bloodRows = [];
   let bloodAlerts = {};
+  let unavailableResponses = new Set();
+  let responsesCheckedAt = {};
   let bloodPeople = {};
   let escalationRows = [];
 
@@ -1953,21 +2300,47 @@
   };
 
   async function renderRequests() {
-    const rows = await q(sb.from('blood_requests').select('*').order('created_at', { ascending: false }).limit(LIST_LIMIT));
-    bloodRows = rows;
-    bloodAlerts = {};
-    const ids = rows.map((r) => r.id);
-    for (let i = 0; i < ids.length; i += 100) {
-      const { data } = await sb.from('blood_request_alerts').select('request_id, status, donor_id, donor_user_id, responded_at')
-        .in('request_id', ids.slice(i, i + 100));
-      (data || []).forEach((a) => { (bloodAlerts[a.request_id] ||= []).push(a); });
+    const token = renderToken;
+    const { rows, counts, pager } = await queuePage('blood_requests', 'blood', ['all', 'active', 'fulfilled', 'expired', 'closed'], 'status', '*', (query, status) => {
+      const now = new Date().toISOString();
+      if (status === 'expired') return query.or(`status.eq.expired,and(status.eq.active,expires_at.lt.${now})`);
+      if (status === 'active') return query.eq('status', 'active').or(`expires_at.is.null,expires_at.gte.${now}`);
+      return query.eq('status', status);
+    });
+    const previousAlerts = bloodAlerts;
+    const previousTimes = responsesCheckedAt;
+    const nextAlerts = {}, checkedAt = {};
+    const unavailable = new Set();
+    const ids = rows.map(r => r.id);
+    if (ids.length) {
+      try {
+        const chunk = 200;
+        for (let offset = 0; ; offset += chunk) {
+          const batch = await q(sb.from('blood_request_alerts').select('request_id, status, donor_id, donor_user_id, responded_at')
+            .in('request_id', ids).order('id').range(offset, offset + chunk - 1));
+          for (const alert of batch) (nextAlerts[alert.request_id] ||= []).push(alert);
+          if (batch.length < chunk) break;
+        }
+        const now = new Date().toISOString();
+        for (const id of ids) checkedAt[id] = now;
+      } catch (_) {
+        for (const id of ids) {
+          unavailable.add(id);
+          nextAlerts[id] = previousAlerts[id] || [];
+          checkedAt[id] = previousTimes[id];
+        }
+      }
     }
-    bloodPeople = await profilesFor(rows.map((r) => r.requester_id));
+    const people = await profilesFor(rows.map(r => r.requester_id));
+    if (token !== renderToken) return '';
+    bloodRows = rows;
+    bloodPeople = people;
+    bloodAlerts = nextAlerts;
+    responsesCheckedAt = checkedAt;
+    unavailableResponses = unavailable;
     const shown = (r) => (isExpired(r) ? 'expired' : r.status);
-    const counts = { all: rows.length };
-    rows.forEach((r) => { counts[shown(r)] = (counts[shown(r)] || 0) + 1; });
     const s = state.blood.status;
-    const list = s === 'all' ? rows : rows.filter((r) => shown(r) === s);
+    const list = rows;
 
     const table = list.length ? `<div class="table-wrap"><table class="table"><thead><tr>
       <th>Patient</th><th>Hospital</th><th>Urgency</th><th>Raised</th><th>Donors</th><th>Status</th><th></th></tr></thead><tbody>
@@ -1979,7 +2352,7 @@
         <td><div>${esc(r.hospital_name)}</div><div class="cell-sub">${esc(r.hospital_city)}</div></td>
         <td>${badge(titleCase(r.urgency_level || 'critical'), r.urgency_level === 'routine' ? 'slate' : r.urgency_level === 'urgent' ? 'amber' : 'red')}</td>
         <td class="nowrap" title="${esc(fmtDateTime(r.created_at))}">${esc(ago(r.created_at))}</td>
-        <td>${esc(alerts.length)} alerted<div class="cell-sub">${accepted ? `<span style="color:var(--green);font-weight:700">${esc(accepted)} accepted</span>` : 'none accepted'}</div></td>
+        <td>${unavailableResponses.has(r.id) ? '<span role="status">Responses unavailable</span> <button class="btn btn-outline btn-sm" data-action="refresh">Retry</button>' : `${esc(alerts.length)} alerted<div class="cell-sub">${accepted ? `<span style="color:var(--green);font-weight:700">${esc(accepted)} accepted</span>` : 'none accepted'}</div>`}</td>
         <td>${statusBadge(shown(r))}</td>
         <td class="actions"><button class="btn btn-outline btn-sm" data-action="open-sos" data-id="${esc(r.id)}">Details</button></td>
       </tr>`;
@@ -1987,7 +2360,7 @@
       : emptyHtml('🩸', s === 'active' ? 'No active SOS requests' : 'Nothing here', 'Emergency blood requests raised in the app appear here.');
 
     return `<div class="toolbar">${tabsHtml('blood', 'status', [['active', 'Active'], ['fulfilled', 'Fulfilled'], ['expired', 'Expired'], ['closed', 'Closed'], ['all', 'All']], s, counts)}</div>
-      <div class="card">${table}</div>`;
+      <div class="card">${table}</div>${pager}`;
   }
 
   ACTIONS['open-sos'] = async (id) => {
@@ -2012,23 +2385,23 @@
           <div class="detail"><div class="k">Hospital</div><div class="v">${esc(r.hospital_name)}, ${esc(r.hospital_city)}</div></div>
           <div class="detail"><div class="k">Hospital phone</div><div class="v">${r.hospital_contact ? `<a href="tel:${esc(r.hospital_contact)}">${esc(r.hospital_contact)}</a>` : '—'}</div></div>
           <div class="detail"><div class="k">Requested by</div><div class="v">${personCell(requester, r.requester_id)}</div></div>
-          <div class="detail"><div class="k">Requester phone</div><div class="v">${requester?.phone ? `<a href="tel:${esc(requester.phone)}">${esc(requester.phone)}</a>` : '—'}</div></div>
+          ${canContact ? `<div class="detail"><div class="k">Requester phone</div><div class="v">${requester?.phone ? `<a href="tel:${esc(requester.phone)}">${esc(requester.phone)}</a>` : '—'}</div></div>` : ''}
           <div class="detail"><div class="k">Urgency</div><div class="v">${esc(titleCase(r.urgency_level))}</div></div>
           <div class="detail"><div class="k">Status</div><div class="v">${statusBadge(isExpired(r) ? 'expired' : r.status)}</div></div>
         </div>
-        <div class="section-title">Donors alerted (${esc(alerts.length)})</div>
+        <div class="section-title">${unavailableResponses.has(id) ? ('Responses unavailable' + (responsesCheckedAt[id] ? ' · last checked ' + fmtDateTime(responsesCheckedAt[id]) : '')) : `Donors alerted (${esc(alerts.length)})`}</div>
         ${alerts.length ? `<div class="list-rows">${alerts.map((a) => {
     const d = donors[a.donor_id];
     return `<div class="list-row"><span>🐾</span><div class="grow"><div class="cell-main">${esc(d?.pet_name || 'Donor')}</div>
           <div class="cell-sub">${esc(d ? `${d.blood_group} · ${d.city}` : '')}${a.responded_at ? ` · answered ${esc(ago(a.responded_at))}` : ''}</div></div>
           ${canContact && d?.emergency_contact ? `<a class="btn btn-ghost btn-sm" href="tel:${esc(d.emergency_contact)}">📞 ${esc(d.emergency_contact)}</a>` : ''}
           ${statusBadge(a.status)}</div>`;
-  }).join('')}</div>` : '<p class="note" style="margin:0">No donors were alerted. There may have been no eligible donor nearby.</p>'}`,
+  }).join('')}</div>` : unavailableResponses.has(id) ? '<p>Close and refresh to retry.</p>' : '<p class="note" style="margin:0">No donors were alerted. There may have been no eligible donor nearby.</p>'}`,
       foot: can('blood.manage') && r.status === 'active'
         ? '<button class="btn btn-danger-outline" data-action="m" data-id="close">Close request</button>' : '',
       handlers: {
         close: async (btn) => {
-          const ok = await confirmBox({ title: 'Close this request?', message: 'Donors stop seeing it. Use this for duplicates, tests, or when the family says it is resolved.', confirmLabel: 'Close request', tone: 'danger', field: { label: 'Reason', required: true } });
+          const ok = await confirmBox({ title: 'Close this request?', message: 'Donors stop seeing it. Use this for duplicates, tests, or when the family says it is resolved. The family gets a notification with your reason.', confirmLabel: 'Close request', tone: 'danger', field: { label: 'Reason (the family sees this)', required: true } });
           if (ok == null) return;
           await busy(btn, async () => {
             await act('blood_request.close', r.id, { reason: ok });
@@ -2041,7 +2414,8 @@
   };
 
   async function renderCalls() {
-    const rows = await q(sb.from('donor_contact_escalations').select('*').order('created_at', { ascending: false }).limit(LIST_LIMIT));
+    const { rows, counts, pager } = await queuePage('donor_contact_escalations', 'blood', ['all', 'open', 'contacted', 'done'], 'status', '*', (query, status) =>
+      status === 'done' ? query.in('status', ['closed', 'donor_declined', 'unreachable']) : query.eq('status', status));
     escalationRows = rows;
     const reqIds = [...new Set(rows.map((r) => r.request_id).filter(Boolean))];
     const donorIds = [...new Set(rows.map((r) => r.donor_id).filter(Boolean))];
@@ -2052,13 +2426,8 @@
     const people = await profilesFor(rows.flatMap((r) => [r.requester_id, r.donor_user_id]));
     rows.forEach((r) => { r._req = requests[r.request_id]; r._donor = donors[r.donor_id]; r._requester = people[r.requester_id]; r._owner = people[r.donor_user_id]; });
 
-    const counts = { all: rows.length };
-    rows.forEach((r) => { counts[r.status] = (counts[r.status] || 0) + 1; });
     const s = state.blood.status;
-    const list = s === 'all' ? rows : s === 'done'
-      ? rows.filter((r) => ['closed', 'donor_declined', 'unreachable'].includes(r.status))
-      : rows.filter((r) => r.status === s);
-    counts.done = (counts.closed || 0) + (counts.donor_declined || 0) + (counts.unreachable || 0);
+    const list = rows;
 
     const table = list.length ? `<div class="table-wrap"><table class="table"><thead><tr>
       <th>Asked</th><th>For</th><th>Donor to call</th><th>Requester</th><th>Status</th><th></th></tr></thead><tbody>
@@ -2066,14 +2435,14 @@
         <td class="nowrap" title="${esc(fmtDateTime(r.created_at))}">${esc(ago(r.created_at))}</td>
         <td>${r._req ? `<div class="cell-main">${esc(r._req.pet_name)} <span class="badge b-red">${esc(r._req.blood_group)}</span></div><div class="cell-sub">${esc(r._req.hospital_name)}, ${esc(r._req.hospital_city)}</div>` : '<span class="cell-sub">Request removed</span>'}</td>
         <td><div class="cell-main">${esc(r._donor?.pet_name || 'Donor')}</div><div class="cell-sub">${r._donor?.emergency_contact ? `<a href="tel:${esc(r._donor.emergency_contact)}">📞 ${esc(r._donor.emergency_contact)}</a>` : esc(r._owner?.full_name || '')}</div></td>
-        <td>${personCell(r._requester, r.requester_id, r._requester?.phone || undefined)}</td>
+        <td>${personCell(r._requester, r.requester_id, (can('blood.contact') && r._requester?.phone) || undefined)}</td>
         <td>${statusBadge(r.status)}${r.staff_note ? `<div class="cell-sub cell-clip">${esc(r.staff_note)}</div>` : ''}</td>
         <td class="actions"><button class="btn btn-outline btn-sm" data-action="edit-call" data-id="${esc(r.id)}">Update</button></td>
       </tr>`).join('')}</tbody></table></div>`
       : emptyHtml('📞', s === 'open' ? 'No call requests waiting' : 'Nothing here', 'When a requester cannot reach a donor in the app, they can ask the team to call. Those requests land here.');
 
     return `<div class="toolbar">${tabsHtml('blood', 'status', [['open', 'Open'], ['contacted', 'Contacted'], ['done', 'Done'], ['all', 'All']], s, counts)}</div>
-      <div class="card">${table}</div>
+      <div class="card">${table}</div>${pager}
       ${can('blood.contact') ? '' : '<p class="note">Phone numbers are shown only to roles with the blood.contact permission.</p>'}`;
   }
 
@@ -2107,9 +2476,12 @@
 
   async function renderDonors() {
     const contact = can('blood.contact');
-    const rows = await q(sb.from('blood_donors')
-      .select(`id, pet_name, species, breed, blood_group, city, area, is_available, last_donation_at, user_id, created_at${contact ? ', emergency_contact' : ''}`)
-      .order('created_at', { ascending: false }).limit(500));
+    const term = searchTerm(state.blood.q);
+    let query = sb.from('blood_donors')
+      .select(`id, pet_name, species, breed, blood_group, city, area, is_available, last_donation_at, user_id, created_at${contact ? ', emergency_contact' : ''}`, { count: 'exact' });
+    if (term) query = query.or(ilikeAny(['pet_name', 'breed', 'blood_group', 'city', 'area'], term));
+    // Every donor can be reached a page at a time (it used to stop at 500).
+    const { rows, total } = await pageOf(query.order('created_at', { ascending: false }).order('id'), state.blood.page || 0);
     const people = await profilesFor(rows.map((d) => d.user_id));
     const resting = (d) => d.last_donation_at && (Date.now() - new Date(d.last_donation_at)) < 90 * 864e5;
     const table = rows.length ? `<div class="table-wrap"><table class="table"><thead><tr>
@@ -2122,9 +2494,10 @@
         <td class="hide-sm">${personCell(people[d.user_id], d.user_id)}</td>
         ${contact ? `<td>${d.emergency_contact ? `<a href="tel:${esc(d.emergency_contact)}">${esc(d.emergency_contact)}</a>` : '—'}</td>` : ''}
       </tr>`).join('')}</tbody></table></div>`
-      : emptyHtml('🐾', 'No registered donors', 'Pets registered as blood donors in the app appear here.');
-    return `<div class="card">${table}</div>`;
+      : emptyHtml('🐾', term ? 'No matching donors' : 'No registered donors', term ? 'Try a pet name, blood group or city.' : 'Pets registered as blood donors in the app appear here.');
+    return `<div class="toolbar">${searchBox('blood', 'Search pet, blood group or city')}</div><div class="card">${table}</div>${pagerHtml('blood', state.blood.page || 0, total)}`;
   }
+  AFTER.blood = () => wireSearch('blood');
 
   // ════════════════════════════════════════════════════════════════════════════
   // "Opens" picker for banners and pop-ups: an app screen, a shop product, a web
@@ -2148,17 +2521,32 @@
   // read-only catalog.
   let shopProductsCache = null;
 
-  /** The store's products as [numeric id, title], loaded once. */
+  /**
+   * The store's products as [numeric id, title], loaded once: every page of
+   * 250 (Shopify's most per request), up to 5,000. It stopped at the first
+   * 250, so later products could not be picked.
+   */
   async function shopProducts() {
     if (shopProductsCache) return shopProductsCache;
-    const res = await fetch(SHOP_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Shopify-Storefront-Access-Token': SHOP_TOKEN },
-      body: JSON.stringify({ query: '{ products(first: 250, sortKey: TITLE) { nodes { id title availableForSale } } }' }),
-    });
-    const body = await res.json();
-    const nodes = body?.data?.products?.nodes;
-    if (!res.ok || !Array.isArray(nodes)) throw new Error('Could not load the shop products.');
+    const nodes = [];
+    let after = null;
+    for (let i = 0; i < 20; i++) {
+      const res = await fetch(SHOP_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Shopify-Storefront-Access-Token': SHOP_TOKEN },
+        body: JSON.stringify({
+          query: `query($after: String) { products(first: 250, after: $after, sortKey: TITLE) {
+            nodes { id title availableForSale } pageInfo { hasNextPage endCursor } } }`,
+          variables: { after },
+        }),
+      });
+      const body = await res.json();
+      const page = body?.data?.products;
+      if (!res.ok || !Array.isArray(page?.nodes)) throw new Error('Could not load the shop products.');
+      nodes.push(...page.nodes);
+      if (!page.pageInfo?.hasNextPage) break;
+      after = page.pageInfo.endCursor;
+    }
     // The app's product page is /shop/<numeric id> (gid://shopify/Product/123 → 123).
     shopProductsCache = nodes.map((n) => [String(n.id).split('/').pop(), n.title + (n.availableForSale ? '' : ' (sold out)')]);
     return shopProductsCache;
@@ -2260,13 +2648,18 @@
     return ['Live', 'green'];
   }
 
+  /**
+   * A banner as the app draws it (promo_carousel.dart): the picture at 2 : 1
+   * under a dark shade, white title and subtitle, and a button only when the
+   * banner opens something. The app has no background or text colour of its
+   * own: the portal used to offer both, and the app ignored them.
+   */
   function bannerPreview(b) {
     const img = safeUrl(b.image_url);
-    const bg = /^#[0-9a-f]{3,8}$/i.test(b.background_color || '') ? b.background_color : '#142C73';
-    const fg = /^#[0-9a-f]{3,8}$/i.test(b.text_color || '') ? b.text_color : '#FFFFFF';
-    return `<div class="banner-preview" style="background-color:${bg};${img ? `background-image:url('${esc(img)}');` : ''}color:${fg}">
+    const opens = !!b.route_url;
+    return `<div class="banner-preview">${img ? `<img src="${esc(img)}" alt="" loading="lazy">` : ''}
       <h4>${esc(b.title || 'Banner title')}</h4>${b.subtitle ? `<p>${esc(b.subtitle)}</p>` : ''}
-      ${b.cta_text ? `<span class="cta">${esc(b.cta_text)}</span>` : ''}</div>`;
+      ${b.cta_text && opens ? `<span class="cta">${esc(b.cta_text)}</span>` : ''}</div>`;
   }
 
   RENDER.banners = async () => {
@@ -2294,7 +2687,7 @@
 
   ACTIONS['edit-banner'] = (id) => {
     const b = id === 'new'
-      ? { title: '', subtitle: '', image_url: '', cta_text: 'Shop now', route_url: '/shop', background_color: '#142C73', text_color: '#FFFFFF', sort_order: (bannerRows.length + 1) * 10, is_active: false }
+      ? { title: '', subtitle: '', image_url: '', cta_text: 'Shop now', route_url: '/shop', sort_order: (bannerRows.length + 1) * 10, is_active: false }
       : { ...bannerRows.find((x) => x.id === id) };
     if (!b) return;
 
@@ -2302,10 +2695,9 @@
       title: $('#bnTitle').value.trim(),
       subtitle: $('#bnSubtitle').value.trim() || null,
       image_url: $('#bnImage').value.trim(),
-      cta_text: $('#bnCta').value.trim() || null,
       route_url: linkPickerRead('bnRoute').value ?? null,
-      background_color: $('#bnBg').value,
-      text_color: $('#bnFg').value,
+      // A button only on a banner that opens something (as the app draws it).
+      cta_text: (linkPickerRead('bnRoute').value && $('#bnCta').value.trim()) || null,
       sort_order: Number($('#bnOrder').value) || 0,
       is_active: $('#bnActive').checked,
       starts_at: $('#bnStart').value ? new Date($('#bnStart').value).toISOString() : null,
@@ -2324,15 +2716,13 @@
         <div class="field"><label for="bnFile">Image *</label>
           <div class="image-drop"><img id="bnThumb" src="${esc(safeUrl(b.image_url))}" alt="" ${safeUrl(b.image_url) ? '' : 'hidden'}>
             <div class="grow"><input type="file" id="bnFile" accept="image/png,image/jpeg,image/webp">
-            <div class="hint">PNG, JPG or WebP, up to 2 MB. Wide images (about 2.2 : 1) look best.</div></div></div>
+            <div class="hint">PNG, JPG or WebP, up to 2 MB. The app shows it at 2 : 1 (e.g. 1536 × 768), under the title in white.</div></div></div>
           <input class="input" id="bnImage" placeholder="…or paste an https:// image URL" value="${esc(b.image_url || '')}" style="margin-top:8px"></div>
         <div class="field-row">
-          <div class="field"><label for="bnCta">Button text</label><input class="input" id="bnCta" maxlength="24" value="${esc(b.cta_text || '')}"></div>
-          <div class="field"><label for="bnRouteKind">Button opens</label>${linkPickerHtml('bnRoute', b.route_url || '', 'Nothing (no button)')}</div>
-        </div>
-        <div class="field-row">
-          <div class="field"><label for="bnBg">Background colour</label><input class="input" type="color" id="bnBg" value="${esc(b.background_color || '#142C73')}" style="height:42px;padding:4px"></div>
-          <div class="field"><label for="bnFg">Text colour</label><input class="input" type="color" id="bnFg" value="${esc(b.text_color || '#FFFFFF')}" style="height:42px;padding:4px"></div>
+          <div class="field"><label for="bnRouteKind">Opens when tapped</label>${linkPickerHtml('bnRoute', b.route_url || '', 'Nothing (picture only)')}
+            <span class="hint">Tapping anywhere on the banner opens it.</span></div>
+          <div class="field"><label for="bnCta">Button text (optional)</label><input class="input" id="bnCta" maxlength="24" value="${esc(b.cta_text || '')}" ${b.route_url ? '' : 'disabled'}>
+            <span class="hint" id="bnCtaHint">${b.route_url ? 'Leave empty for no button.' : 'A banner that opens nothing has no button.'}</span></div>
         </div>
         <div class="field-row">
           <div class="field"><label for="bnStart">Show from</label><input class="input" type="datetime-local" id="bnStart" value="${esc(toLocalInput(b.starts_at))}"></div>
@@ -2362,8 +2752,13 @@
     });
 
     const repaint = () => { $('#bnPreview').innerHTML = bannerPreview(read()); };
-    linkPickerWire('bnRoute');
-    ['bnTitle', 'bnSubtitle', 'bnCta', 'bnBg', 'bnFg', 'bnImage'].forEach((f) => document.getElementById(f).addEventListener('input', repaint));
+    linkPickerWire('bnRoute', () => {
+      const opens = !!linkPickerRead('bnRoute').value;
+      $('#bnCta').disabled = !opens;
+      $('#bnCtaHint').textContent = opens ? 'Leave empty for no button.' : 'A banner that opens nothing has no button.';
+      repaint();
+    });
+    ['bnTitle', 'bnSubtitle', 'bnCta', 'bnImage'].forEach((f) => document.getElementById(f).addEventListener('input', repaint));
     const setThumb = (url) => { $('#bnThumb').src = url; $('#bnThumb').hidden = !url; };
     $('#bnImage').addEventListener('change', () => setThumb(safeUrl($('#bnImage').value.trim())));
     $('#bnFile').addEventListener('change', async (e) => {
@@ -2572,10 +2967,20 @@
   }
 
   RENDER.announce = async () => {
-    const rows = await q(sb.from('admin_broadcasts').select('*').order('created_at', { ascending: false }).limit(50));
-    const schedules = await q(sb.from('message_schedules').select('*').order('created_at', { ascending: false }).limit(100));
-    const dayAgo = Date.now() - 864e5;
-    const used = rows.filter((r) => r.audience !== 'user' && r.status !== 'failed' && new Date(r.created_at) > dayAgo).length;
+    // History a page at a time (it stopped at the newest 50); the 24-hour
+    // limit is counted on its own, not from whatever page is open.
+    const page = state.announce.page || 0;
+    const dayAgo = new Date(Date.now() - 864e5).toISOString();
+    const finishedStatuses = ['completed', 'cancelled'];
+    const [{ rows, total }, used, schedules, finished] = await Promise.all([
+      pageOf(sb.from('admin_broadcasts').select('*', { count: 'exact' }).order('created_at', { ascending: false }).order('id'), page),
+      countOf('admin_broadcasts', (b) => b.neq('audience', 'user').neq('status', 'failed').gt('created_at', dayAgo)),
+      // Running, paused and failed schedules always; finished ones on request.
+      q(sb.from('message_schedules').select('*')
+        .not('status', 'in', `(${(state.announce.finished ? [] : finishedStatuses).join(',') || 'none'})`)
+        .order('created_at', { ascending: false }).limit(200)),
+      countOf('message_schedules', (b) => b.in('status', finishedStatuses)),
+    ]);
     const d = announceDraft;
     const opt = (list, cur) => list.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`).join('');
 
@@ -2627,13 +3032,21 @@
       : emptyHtml('📣', 'Nothing sent yet', 'Announcements you send appear here with how many people they reached.');
 
     const scheduleList = schedules.map((r) => `<div class="card card-pad">
-      <strong>${esc(r.payload.title)}</strong> · ${esc(r.status)}
-      <p>${esc(new Date(r.next_run_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }))} IST · ${esc(r.recurrence)} · ${esc(r.remaining_runs)} sends left</p>
+      <strong>${esc(r.payload?.title)}</strong> · ${esc(r.status)}
+      <p>To ${esc(audienceLabel(r.payload?.audience, r.payload?.audience_value).replace(/^\w/, (c) => c.toLowerCase()))} · ${esc(new Date(r.next_run_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }))} IST · ${esc(r.recurrence)} · ${esc(r.remaining_runs)} sends left</p>
       ${r.last_error ? `<p role="alert">${esc(r.last_error)}</p>` : ''}
       ${['active', 'paused'].includes(r.status) ? `<button class="btn btn-outline" data-action="schedule-${r.status === 'active' ? 'pause' : 'resume'}" data-id="${esc(r.id)}">${r.status === 'active' ? 'Pause' : 'Resume'}</button>
       <button class="btn btn-outline" data-action="schedule-cancel" data-id="${esc(r.id)}">Cancel future sends</button>` : ''}
       </div>`).join('') || '<p>No scheduled announcements.</p>';
-    return `<div class="grid-2">${form}${preview}</div><div class="section-title">Scheduled announcements</div>${scheduleList}<div class="section-title">Sent</div><div class="card">${history}</div>`;
+    const finishedToggle = finished
+      ? `<button class="btn btn-ghost btn-sm" data-action="schedules-finished">${state.announce.finished ? 'Hide finished' : `Show finished (${esc(finished)})`}</button>` : '';
+    return `<div class="grid-2">${form}${preview}</div><div class="toolbar"><div class="section-title grow" style="margin:0">Scheduled announcements</div>${finishedToggle}</div>${scheduleList}
+      <div class="section-title">Sent</div><div class="card">${history}</div>${pagerHtml('announce', page, total)}`;
+  };
+
+  ACTIONS['schedules-finished'] = () => {
+    state.announce.finished = !state.announce.finished;
+    renderCurrent();
   };
 
   function readAnnouncement() {
@@ -3265,9 +3678,12 @@
   }
 
   RENDER.promote = async () => {
-    const rows = await q(sb.from('promotions').select('*').order('created_at', { ascending: false }).limit(50));
-    const dayAgo = Date.now() - 864e5;
-    const used = rows.filter((r) => r.audience !== 'user' && r.status !== 'failed' && new Date(r.created_at) > dayAgo).length;
+    const page = state.promote.page || 0;
+    const dayAgo = new Date(Date.now() - 864e5).toISOString();
+    const [{ rows, total }, used] = await Promise.all([
+      pageOf(sb.from('promotions').select('*', { count: 'exact' }).order('created_at', { ascending: false }).order('id'), page),
+      countOf('promotions', (b) => b.neq('audience', 'user').neq('status', 'failed').gt('created_at', dayAgo)),
+    ]);
     const d = promoDraft;
     const opt = (list, cur) => list.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`).join('');
 
@@ -3313,7 +3729,7 @@
       </tr>`).join('')}</tbody></table></div>`
       : emptyHtml('🏷️', 'No promotions yet', 'Promotions you send appear here with how many people they reached.');
 
-    return `<div class="grid-2">${form}${preview}</div><div class="section-title">Sent</div><div class="card">${history}</div>`;
+    return `<div class="grid-2">${form}${preview}</div><div class="section-title">Sent</div><div class="card">${history}</div>${pagerHtml('promote', page, total)}`;
   };
 
   function readPromotion() {
@@ -3454,22 +3870,16 @@
   async function orderSourceStats() {
     const now = new Date();
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-    const [month, appAll, webAll] = await Promise.all([
-      q(sb.from('orders').select('total_amount, checkout_intent_id, status').gte('placed_at', monthStart).neq('status', 'cancelled').limit(5000)),
-      countOf('orders', (b) => bySource('app')(b).neq('status', 'cancelled')),
-      countOf('orders', (b) => bySource('web')(b).neq('status', 'cancelled')),
-    ]);
-    const sum = (rows) => rows.reduce((s, o) => s + Number(o.total_amount || 0), 0);
-    const app = month.filter(fromApp);
-    const web = month.filter((o) => !fromApp(o));
-    return { app: app.length, appRev: sum(app), web: web.length, webRev: sum(web), appAll, webAll,
-      share: month.length ? Math.round((app.length * 100) / month.length) : 0,
+    const totals = await q(sb.rpc('portal_order_totals', { p_since: monthStart }).single());
+    const { app, web } = totals;
+    return { app, web, appRev: totals.app_revenue, webRev: totals.web_revenue,
+      appAll: totals.app_all, webAll: totals.web_all, share: app + web ? Math.round(app * 100 / (app + web)) : 0,
       monthName: now.toLocaleString('en-IN', { month: 'long' }) };
   }
 
   const ORDER_STATUSES = [['', 'All statuses'], ['placed', 'Placed'], ['shipped', 'Shipped'],
     ['outForDelivery', 'Out for delivery'], ['delivered', 'Delivered'], ['cancelled', 'Cancelled'],
-    ['refund_due', 'Cancelled in the app: refund due']];
+    ['cancel_pending', 'Cancellation awaiting Shopify'], ['refund_due', 'Cancelled in the app: refund due']];
   // Why a customer cancelled in the app (orders.cancel_reason).
   const CANCEL_REASONS = {
     mistake: 'Ordered by mistake', price: 'Found a better price', address: 'Change the delivery address',
@@ -3506,6 +3916,7 @@
   function orderFilters(b, f, { source = true } = {}) {
     let x = source ? bySource(f.source || 'all')(b) : b;
     if (f.status === 'refund_due') x = x.eq('cancel_refund_due', true);
+    else if (f.status === 'cancel_pending') x = x.not('cancel_requested_at', 'is', null).eq('status', 'placed');
     else if (f.status) x = x.eq('status', f.status);
     const [from, to] = orderRange(f);
     if (from) x = x.gte('placed_at', from.toISOString());
@@ -3532,22 +3943,36 @@
 
   const filtersActive = (f) => !!(f.q || f.status || f.range !== 'all' || (f.source && f.source !== 'all'));
 
+  /**
+   * How many orders match the filters and their value, added up in the
+   * database (portal_order_summary, 20261205120000). The page used to
+   * download every matching order, up to 20,000, on each render.
+   */
+  async function orderSummary(f) {
+    const [from, to] = orderRange(f);
+    const r = await q(sb.rpc('portal_order_summary', {
+      p_source: f.source || 'all', p_status: f.status || null,
+      p_from: from ? from.toISOString() : null, p_to: to ? to.toISOString() : null,
+      p_q: (f.q || '').replace(/[,()%*]/g, ' ').trim() || null,
+    }).single());
+    return { value: Number(r.value || 0), cancelled: Number(r.cancelled || 0) };
+  }
+
   RENDER.orders = async () => {
     const f = state.orders;
     const size = PAGE_SIZES.includes(Number(f.size)) ? Number(f.size) : 100;
     const query = orderSort(orderFilters(sb.from('orders').select('*', { count: 'exact' }), f), f.sort);
     const counted = (src) => countOf('orders', (b) => bySource(src)(orderFilters(b, f, { source: false })));
-    const [{ rows, total }, st, nAll, nApp, nWeb, values] = await Promise.all([
+    const [{ rows, total }, st, nAll, nApp, nWeb, summary] = await Promise.all([
       pageOf(query, f.page || 0, size),
       orderSourceStats(),
       counted('all'),
       counted('app'),
       counted('web'),
-      allFilteredOrders(f, 'total_amount, status'),
+      orderSummary(f),
     ]);
     orderRows = rows;
-    const live = values.filter((o) => o.status !== 'cancelled');
-    const value = live.reduce((s, o) => s + Number(o.total_amount || 0), 0);
+    const { value, cancelled } = summary;
     const opts = (list, cur) => list.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(cur) ? 'selected' : ''}>${esc(l)}</option>`).join('');
     const metrics = `<div class="metrics">
       <div class="metric"><span class="metric-label">📱 App orders · ${esc(st.monthName)}</span><span class="metric-value">${esc(st.app)}</span><span class="metric-sub">${esc(money(st.appRev))} · ${esc(st.appAll)} all time</span></div>
@@ -3565,7 +3990,7 @@
       ${filtersActive(f) ? '<button class="btn btn-ghost btn-sm" data-action="orders-clear">Clear filters</button>' : ''}
       <button class="btn btn-outline btn-sm" data-action="orders-export" ${total ? '' : 'disabled'}>⬇ Export CSV</button>
     </div>
-    <p class="cell-sub" style="margin:0 0 10px"><b>${esc(total.toLocaleString('en-IN'))}</b> order${total === 1 ? '' : 's'} match · value <b>${esc(money(value))}</b>${values.length - live.length ? ` (excluding ${esc(values.length - live.length)} cancelled)` : ''}</p>`;
+    <p class="cell-sub" style="margin:0 0 10px"><b>${esc(total.toLocaleString('en-IN'))}</b> order${total === 1 ? '' : 's'} match · value <b>${esc(money(value))}</b>${cancelled ? ` (excluding ${esc(cancelled)} cancelled)` : ''}</p>`;
     const table = rows.length ? `<div class="table-wrap"><table class="table"><thead><tr>
       <th>Order</th><th>Source</th><th>Customer</th><th>Placed</th><th>Total</th><th>Status</th><th class="hide-sm">Account</th><th></th></tr></thead><tbody>
       ${rows.map((o) => `<tr>
@@ -3637,9 +4062,14 @@
   };
 
   ACTIONS['open-order'] = async (id) => {
-    const o = orderRows.find((x) => x.id === id);
-    if (!o) return;
-    const { data: items } = await sb.from('order_items').select('*').eq('order_id', o.id);
+    let o = orderRows.find((x) => x.id === id);
+    if (!o) {
+      const { data, error } = await sb.from('orders').select('*').eq('id', id).maybeSingle();
+      if (error) { toast(error.message, 'error'); return; }
+      if (!data) { toast('Order not found.', 'error'); return; }
+      o = data;
+    }
+    const items = await q(sb.from('order_items').select('*').eq('order_id', o.id));
     openModal({
       title: `Order ${o.id}`,
       subtitle: `Placed ${fmtDateTime(o.placed_at)} · ${titleCase(o.status || '')} · ${fromApp(o) ? 'Placed in the app' : 'Placed on the website'}`,
@@ -3660,18 +4090,34 @@
           <div class="detail"><div class="k">Shipping</div><div class="v">${esc(money(o.shipping_amount))}</div></div>
           <div class="detail"><div class="k">Total</div><div class="v cell-main">${esc(money(o.total_amount))}</div></div>
         </div>
-        ${o.cancel_requested_at ? `<div class="section-title">Cancelled by the customer in the app</div>
+        ${o.cancel_requested_at ? `<div class="section-title">Customer cancellation request</div>
           <div class="detail-grid">
             <div class="detail"><div class="k">When</div><div class="v">${esc(fmtDateTime(o.cancel_requested_at))}</div></div>
             <div class="detail"><div class="k">Reason</div><div class="v">${esc(CANCEL_REASONS[o.cancel_reason] || o.cancel_reason || '—')}</div></div>
             ${o.cancel_note ? `<div class="detail full"><div class="k">In their words</div><div class="quote">${esc(o.cancel_note)}</div></div>` : ''}
             <div class="detail full"><div class="k">Refund</div><div class="v">${o.cancel_refund_due
     ? `${badge('To do', 'amber')} Refund ${esc(money(o.total_amount))} in Shopify (Orders → this order → Refund), then mark it done here.`
-    : (o.payment_method === 'cod' ? 'Nothing was paid (cash on delivery).' : badge('Done', 'green'))}</div></div>
+    : (o.payment_method === 'cod' || Number(o.total_amount) <= 0
+      ? 'Nothing was paid (cash on delivery or ₹0 order).'
+      : (o.staff_refund_confirmed_at ? badge('Refund recorded ' + fmtDateTime(o.staff_refund_confirmed_at), 'green') : badge('Check refund in Shopify', 'blue')))}</div></div>
           </div>` : ''}`,
-      foot: o.cancel_refund_due && can('orders.manage')
-        ? '<button class="btn btn-primary" data-action="m" data-id="refunded">Refund done</button>' : '',
+      foot: o.status === 'cancelled' && o.cancel_refund_due && can('orders.manage')
+        ? '<button class="btn btn-primary" data-action="m" data-id="refunded">Refund done</button>'
+        : (o.cancel_requested_at && o.status === 'placed' && can('orders.manage')
+          ? '<button class="btn btn-outline" data-action="m" data-id="verify">Check cancellation with Shopify</button>' : ''),
       handlers: {
+        verify: (btn) => busy(btn, async () => {
+          const result = await act('order.check_cancellation', o.id);
+          if (result.cancelled || result.released) {
+            closeModal();
+            await renderCurrent();
+            refreshCounts();
+          }
+          toast(result.cancelled ? 'Shopify confirmed cancellation.'
+            : result.released ? `Shopify never cancelled this order. The request is released, so the customer can cancel again.${result.notified ? ' They got a notification.' : ' They could not be notified: let them know.'}`
+            : 'Shopify still shows this order as open. Check again after 15 minutes from the request.',
+          result.cancelled ? 'success' : 'warning');
+        }),
         refunded: async (btn) => {
           const ok = await confirmBox({ title: 'Refund done in Shopify?', message: `Mark ${o.id} as refunded. Do this only after the refund shows in Shopify.`, confirmLabel: 'Mark as refunded' });
           if (ok == null) return;
@@ -3953,14 +4399,25 @@
   ACTIONS['export-audit'] = async (_id, btn) => {
     if (!can('audit.export')) return;
     await busy(btn, async () => {
+      // Each batch continues after the last row of the one before (by
+      // created_at, id), not at an offset: staff acting while the export runs
+      // add rows at the top, which shifted offsets and repeated entries.
       const out = [];
       let total = 0;
+      let last = null;
       while (out.length < AUDIT_EXPORT_MAX) {
-        const { rows, total: count } = await pageOf(
-          auditQuery('*', { count: 'exact' }), Math.floor(out.length / AUDIT_EXPORT_BATCH), AUDIT_EXPORT_BATCH);
-        total = count;
+        let query = auditQuery('*', out.length ? {} : { count: 'exact' });
+        if (last) {
+          const at = `"${last.created_at}"`;
+          query = query.or(`created_at.lt.${at},and(created_at.eq.${at},id.lt.${last.id})`);
+        }
+        const { data, error, count } = await query.limit(AUDIT_EXPORT_BATCH);
+        if (error) throw error;
+        if (!out.length) total = count ?? 0;
+        const rows = data || [];
         out.push(...rows);
-        if (rows.length < AUDIT_EXPORT_BATCH || out.length >= total) break;
+        if (rows.length < AUDIT_EXPORT_BATCH) break;
+        last = rows[rows.length - 1];
       }
       const { from, to, result } = state.audit;
       const tag = [result !== 'all' ? result.toLowerCase() : '', from, to ? `to-${to}` : ''].filter(Boolean).join('-');
