@@ -122,6 +122,17 @@ button { font: inherit; }
 .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
 .field label { font-size: 12px; font-weight: 700; color: var(--text-2); }
 .field .hint { font-size: 11px; color: var(--text-3); }
+/* Staff roles: tick boxes, several allowed (6 Dec 2026). */
+.role-picker { border: 0; padding: 0; margin: 0 0 14px; min-width: 0; }
+.role-picker legend { font-size: 12px; font-weight: 700; color: var(--text-2); padding: 0; margin-bottom: 6px; }
+.field .check-row {
+  display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px; margin-bottom: 6px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer;
+  font-size: 13px; font-weight: 400; color: var(--text);
+}
+.field .check-row:hover { background: var(--bg-hover); }
+.check-row input { margin-top: 3px; accent-color: var(--teal); width: 16px; height: 16px; flex: none; }
+.check-row .cell-sub { display: block; margin-top: 2px; }
 .input, .select, .textarea {
   width: 100%; padding: 10px 12px; border-radius: var(--radius-sm);
   background: var(--bg-input); border: 1px solid var(--border-strong); color: var(--text);
@@ -245,6 +256,17 @@ a.metric:hover { border-color: var(--teal); transform: translateY(-1px); }
 .metric-sub { font-size: 11px; color: var(--text-3); }
 .metric.alert .metric-value { color: var(--red); }
 .metric.warn .metric-value { color: var(--amber); }
+/* Dashboard → Pet Services, last 7 days (6 Dec 2026). */
+.mini-stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.mini-stat {
+  display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: var(--radius-sm);
+  background: var(--bg-hover); text-decoration: none; color: inherit; border: 1px solid transparent;
+}
+a.mini-stat:hover { border-color: var(--teal); }
+.mini-value { font-family: var(--font-heading); font-size: 22px; font-weight: 900; line-height: 1.1; }
+.mini-label { font-size: 11px; color: var(--text-2); }
+.mini-stat.warn .mini-value { color: var(--amber); }
+.dash-services { margin-bottom: 20px; }
 .grid-2 { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; align-items: start; }
 .nowrap { white-space: nowrap; }
 .chart-box { position: relative; height: 260px; padding: 12px 16px 16px; }

@@ -278,7 +278,7 @@
   }
 
   // ── Session and permissions ────────────────────────────────────────────────
-  const me = { staff: null, roleName: '', perms: new Set() };
+  const me = { staff: null, roleName: '', roleIds: [], perms: new Set() };
   const can = (...perms) => perms.some((p) => me.perms.has(p));
 
   /** Calls the admin-action edge function. Resolves with its result or throws. */
@@ -382,13 +382,18 @@
 
     if (!await requireStaffMfa()) return;
 
-    const [{ data: perms }, { data: role }] = await Promise.all([
-      sb.from('admin_role_permissions').select('permission_id').eq('role_id', staff.role_id),
-      sb.from('admin_roles').select('name').eq('id', staff.role_id).maybeSingle(),
+    // Every role they hold, main role first; a permission from any of them
+    // counts (several roles since 6 Dec 2026, as the database checks).
+    const { data: extraRoles } = await sb.from('admin_user_roles').select('role_id').eq('admin_user_id', staff.id);
+    const roleIds = [...new Set([staff.role_id, ...(extraRoles || []).map((r) => r.role_id)])];
+    const [{ data: perms }, { data: roles }] = await Promise.all([
+      sb.from('admin_role_permissions').select('permission_id').in('role_id', roleIds),
+      sb.from('admin_roles').select('id, name').in('id', roleIds),
     ]);
     me.staff = staff;
+    me.roleIds = roleIds;
     me.perms = new Set((perms || []).map((p) => p.permission_id));
-    me.roleName = role?.name || titleCase(staff.role_id);
+    me.roleName = roleIds.map((id) => (roles || []).find((r) => r.id === id)?.name || titleCase(id)).join(' + ');
 
     $('#meName').textContent = staff.full_name || staff.email;
     $('#meRole').textContent = me.roleName;
@@ -843,6 +848,8 @@
     if (queue === 'calls' && id === 'blood') Object.assign(state.blood, { tab: 'calls', status: 'open', page: 0 });
     if (queue === 'sos' && id === 'blood') Object.assign(state.blood, { tab: 'requests', status: 'active', page: 0 });
     if (queue === 'pending' && ['bookings','providers'].includes(id)) Object.assign(state[id], { status: 'pending', page: 0 });
+    if (['docs', 'approved'].includes(queue) && id === 'providers') Object.assign(state.providers, { status: queue, page: 0 });
+    if (['confirmed', 'completed', 'cancelled'].includes(queue) && id === 'bookings') Object.assign(state.bookings, { status: queue, page: 0 });
     if (queue === 'open' && id === 'reports') Object.assign(state.reports, {status: 'open', page: 0});
     currentView = view;
     document.body.classList.remove('nav-open');
@@ -942,12 +949,45 @@
   // ════════════════════════════════════════════════════════════════════════════
   let activityChart = null;
 
+  /**
+   * Providers already decided on (approved, or turned down) who have a
+   * document waiting, such as a police certificate sent later from their
+   * dashboard. Applications still pending are counted as such, not here.
+   * Null when it can't be read.
+   */
+  async function providersWithWaitingDocs() {
+    const { data, error } = await sb.from('provider_documents').select('provider_id').eq('status', 'pending').limit(1000);
+    if (error) return null;
+    const ids = [...new Set((data || []).map((d) => d.provider_id))];
+    if (!ids.length) return [];
+    const { data: decided, error: e2 } = await sb.from('service_providers').select('id')
+      .in('id', ids).neq('verification_status', 'pending');
+    return e2 ? null : (decided || []).map((p) => p.id);
+  }
+
   RENDER.dashboard = async () => {
     const now = new Date().toISOString();
     const week = new Date(Date.now() - 7 * 864e5).toISOString();
     const jobs = {};
     if (can('reports.view', 'reports.manage')) jobs.reports = countOf('user_reports', (b) => b.eq('status', 'open'));
     if (can('providers.view')) jobs.providers = countOf('service_providers', (b) => b.eq('verification_status', 'pending'));
+    if (can('providers.documents.view')) jobs.docs = providersWithWaitingDocs().then((ids) => (ids == null ? null : ids.length));
+    if (can('providers.view')) {
+      jobs.newProviders = countOf('service_providers', (b) => b.eq('verification_status', 'approved').gte('reviewed_at', week));
+    }
+    if (can('reports.view', 'reports.manage')) {
+      jobs.bookingReports = countOf('user_reports', (b) => b.eq('status', 'open').not('booking_id', 'is', null));
+      jobs.lost = countOf('lost_pet_alerts', (b) => b.eq('status', 'open')
+        .gte('created_at', new Date(Date.now() - LOST_LIVE_MS).toISOString()));
+    }
+    if (can('clinics.view', 'clinics.approve', 'notifications.send')) {
+      jobs.cities = countOf('service_interest', (b) => b.is('notified_at', null));
+    }
+    if (can('notifications.send')) {
+      // Real birthdays in the next 7 days that can still get an offer.
+      jobs.birthdays = sb.rpc('portal_upcoming_birthdays', { p_days: 7 })
+        .then(({ data, error }) => (error ? null : (data || []).filter((r) => !birthdayBlock(r)).length));
+    }
     if (can('clinics.view', 'clinics.approve')) {
       jobs.clinics = countOf('vet_clinics', (b) => b.eq('verification_status', 'pending'));
       jobs.banks = countOf('blood_banks', (b) => b.eq('verification_status', 'pending'));
@@ -956,13 +996,23 @@
       jobs.sos = countOf('blood_requests', (b) => b.eq('status', 'active').gt('expires_at', now));
     }
     if (can('blood.contact', 'blood.manage')) jobs.calls = countOf('donor_contact_escalations', (b) => b.eq('status', 'open'));
-    if (can('bookings.view', 'bookings.manage')) jobs.bookings = countOf('service_bookings', (b) => b.eq('status', 'pending'));
+    if (can('bookings.view', 'bookings.manage')) {
+      jobs.bookings = countOf('service_bookings', (b) => b.eq('status', 'pending'));
+      // Pet Services, last 7 days.
+      jobs.booked = countOf('service_bookings', (b) => b.gte('created_at', week));
+      jobs.done = countOf('service_bookings', (b) => b.eq('status', 'completed').gte('updated_at', week));
+      jobs.cancelled = countOf('service_bookings', (b) => b.eq('status', 'cancelled').gte('updated_at', week));
+      jobs.providerCancels = countOf('service_bookings', (b) => b.eq('cancel_reason', 'provider_cancelled').gte('updated_at', week));
+    }
     if (can('users.view', 'users.manage')) {
       jobs.users = countOf('profiles');
       jobs.newUsers = countOf('profiles', (b) => b.gte('created_at', week));
     }
     if (can('orders.view', 'orders.manage')) {
       jobs.orders = countOf('orders', (b) => b.gte('placed_at', week));
+      // Sales in rupees: what the Orders page adds up, not cancelled.
+      jobs.sales = sb.rpc('portal_order_summary', { p_from: week })
+        .then(({ data, error }) => (error ? null : Number(data?.[0]?.value ?? 0)));
       jobs.refunds = countOf('orders', (b) => b.eq('cancel_refund_due', true));
       // A cancellation Shopify hasn't confirmed in 15 minutes is stuck: the
       // customer can't ask again until staff check it with Shopify.
@@ -995,11 +1045,16 @@
       metric('calls', 'Call requests', '📞', 'blood?queue=calls', 'Waiting for the team', 'alert'),
       metric('reports', 'Open reports', '🚩', 'reports?queue=open', 'Not reviewed yet', 'warn'),
       metric('providers', 'Pending providers', '🛡️', 'providers?queue=pending', 'Awaiting verification', 'warn'),
+      metric('docs', 'Documents to check', '📄', 'providers?queue=docs', 'From approved providers', 'warn'),
       show('clinics') ? `<a class="metric ${listings > 0 ? 'warn' : ''}" href="#/directory"><span class="metric-label">🏥 Pending listings</span><span class="metric-value">${esc(listings ?? '—')}</span><span class="metric-sub">Clinics and blood banks</span></a>` : '',
       metric('support', 'Awaiting our reply', '💬', 'support', n.supportOldest ? `Longest wait: ${ago(n.supportOldest).replace(' ago', '')}` : 'Customers writing to Doggy Ji', 'alert'),
       metric('bookings', 'Pending bookings', '📅', 'bookings?queue=pending', 'Not confirmed yet', ''),
       metric('users', 'Users', '👤', 'users', show('newUsers') ? `+${num('newUsers')} in the last 7 days` : '', ''),
       metric('orders', 'Orders (7 days)', '📦', 'orders', 'From Shopify', ''),
+      show('sales') ? `<a class="metric" href="#/orders"><span class="metric-label">💰 Sales (7 days)</span><span class="metric-value">${esc(n.sales == null ? '—' : money(n.sales))}</span><span class="metric-sub">Orders not cancelled</span></a>` : '',
+      metric('lost', 'Lost pets', '🔎', 'lost', 'Owners still searching', ''),
+      metric('birthdays', 'Birthdays this week', '🎂', 'birthdays', 'Can still get an offer', ''),
+      metric('cities', 'City requests', '📍', 'cities', 'People waiting to hear', ''),
     ].join('');
 
     const attention = [
@@ -1007,14 +1062,19 @@
       ['calls', '📞', 'Donor call requests to handle', 'blood?queue=calls'],
       ['reports', '🚩', 'User reports to review', 'reports?queue=open'],
       ['providers', '🛡️', 'Provider applications to verify', 'providers?queue=pending'],
+      ['docs', '📄', 'Providers with a document to check (such as a police certificate)', 'providers?queue=docs'],
+      ['bookingReports', '📅', 'Reports about a booking', 'reports?queue=open'],
       ['support', '💬', 'Customers waiting for a support reply', 'support'],
       ['refunds', '💸', 'Orders cancelled in the app, waiting for a refund', 'orders?queue=refunds'],
       ['stuckCancels', '⏳', 'Cancellations Shopify hasn\'t confirmed: check them with Shopify', 'orders?queue=cancels'],
+      ['birthdays', '🎂', 'Pet birthdays this week without an offer', 'birthdays'],
+      ['cities', '📍', 'People waiting to hear when a service reaches their city', 'cities'],
+      ['lost', '🔎', 'Lost pets still being searched for', 'lost'],
     ].filter(([k]) => n[k] > 0);
     if (listings > 0) attention.push(['listings', '🏥', 'Clinic / blood bank listings to review', 'directory']);
 
     // A count that could not be read is not zero: say so instead of an all-clear.
-    const CHECKED = { sos: 'blood SOS', calls: 'call requests', reports: 'reports', providers: 'providers', clinics: 'clinic listings', banks: 'blood bank listings', support: 'support', refunds: 'refunds due', stuckCancels: 'unconfirmed cancellations' };
+    const CHECKED = { sos: 'blood SOS', calls: 'call requests', reports: 'reports', providers: 'providers', docs: 'provider documents', bookingReports: 'booking reports', clinics: 'clinic listings', banks: 'blood bank listings', support: 'support', refunds: 'refunds due', stuckCancels: 'unconfirmed cancellations', birthdays: 'pet birthdays', cities: 'city requests', lost: 'lost pets' };
     const unchecked = Object.keys(CHECKED).filter((k) => k in n && n[k] == null).map((k) => CHECKED[k]);
     const uncheckedHtml = unchecked.length
       ? `<p class="note" style="margin:0 16px 14px">⚠️ Could not check: ${esc(unchecked.join(', '))}. This list may be incomplete. Press Refresh to try again.</p>`
@@ -1044,6 +1104,18 @@
           <div class="chart-box"><canvas id="activityChart"></canvas></div></div>`
       : '';
 
+    // Pet Services, last 7 days: what is moving, and providers letting people down.
+    const services = show('booked')
+      ? `<div class="card card-pad dash-services"><div class="card-head" style="padding:0 0 10px"><div><h3>Pet Services, last 7 days</h3></div>
+          <a class="btn btn-ghost btn-sm" href="#/bookings">Bookings →</a></div>
+          <div class="mini-stats">
+            ${[['booked', 'New bookings', 'bookings'], ['done', 'Completed', 'bookings?queue=completed'],
+    ['cancelled', 'Cancelled', 'bookings?queue=cancelled'], ['providerCancels', 'Cancelled by the provider', 'bookings?queue=cancelled'],
+    ...(show('newProviders') ? [['newProviders', 'New providers approved', 'providers?queue=approved']] : [])]
+    .map(([k, label, href]) => `<a class="mini-stat ${k === 'providerCancels' && n[k] > 0 ? 'warn' : ''}" href="#/${href}"><span class="mini-value">${esc(num(k))}</span><span class="mini-label">${esc(label)}</span></a>`).join('')}
+          </div></div>`
+      : '';
+
     let operations = '';
     if (can('audit.view')) {
       try {
@@ -1057,7 +1129,7 @@
       }
     }
     return `
-      <div class="metrics">${metrics || ''}</div>${operations}
+      <div class="metrics">${metrics || ''}</div>${services}${operations}
       <div class="${chart ? 'grid-2' : ''}">
         ${chart}
         <div class="stack">
@@ -1848,12 +1920,22 @@
   let providerPeople = {};
 
   RENDER.providers = async () => {
-    const { rows, counts, pager } = await queuePage('service_providers', 'providers', ['all', 'pending', 'approved', 'rejected'], 'verification_status');
+    // "Documents to check": providers already decided on with a document
+    // waiting (6 Dec 2026), e.g. a police certificate sent later.
+    const canDocs = can('providers.documents.view');
+    if (!canDocs && state.providers.status === 'docs') state.providers.status = 'pending';
+    const docIds = canDocs ? (await providersWithWaitingDocs()) || [] : [];
+    const { rows, counts, pager } = await queuePage('service_providers', 'providers',
+      ['all', 'pending', 'approved', 'rejected', ...(canDocs ? ['docs'] : [])], 'verification_status', '*',
+      (query, status) => (status === 'docs'
+        ? query.in('id', docIds.length ? docIds : ['00000000-0000-0000-0000-000000000000'])
+        : query.eq('verification_status', status)));
     providerRows = rows;
     providerPeople = await profilesFor(rows.map((p) => p.user_id));
     const s = state.providers.status;
     const list = rows;
-    const tabs = tabsHtml('providers', 'status', [['pending', 'Pending'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['all', 'All']], s, counts);
+    const tabs = tabsHtml('providers', 'status', [['pending', 'Pending'], ...(canDocs ? [['docs', 'Documents to check']] : []),
+      ['approved', 'Approved'], ['rejected', 'Rejected'], ['all', 'All']], s, counts);
 
     const table = list.length ? `<div class="table-wrap"><table class="table"><thead><tr>
       <th>Provider</th><th>City</th><th>Services</th><th class="hide-sm">Experience</th><th>Status</th><th class="hide-sm">Applied</th><th></th></tr></thead><tbody>
@@ -1866,7 +1948,8 @@
         <td class="hide-sm nowrap">${esc(fmtDate(p.created_at))}</td>
         <td class="actions"><button class="btn btn-outline btn-sm" data-action="open-provider" data-id="${esc(p.id)}">Review</button></td>
       </tr>`).join('')}</tbody></table></div>`
-      : emptyHtml('🛡️', s === 'pending' ? 'No applications waiting' : 'Nothing here', 'Service providers apply from the app’s Pet Services section.');
+      : emptyHtml('🛡️', s === 'pending' ? 'No applications waiting' : s === 'docs' ? 'No documents waiting' : 'Nothing here',
+        s === 'docs' ? 'Approved providers can send a police certificate from their dashboard; it shows here to check.' : 'Service providers apply from the app’s Pet Services section.');
 
     return `<div class="toolbar">${tabs}</div><div class="card">${table}</div>${pager}`;
   };
@@ -4271,25 +4354,48 @@
   // ════════════════════════════════════════════════════════════════════════════
   let staffRows = [];
   let roleRows = [];
+  /** Staff id → their role ids, main role first. */
+  let staffRoles = {};
+  /** Role id → how many permissions it has (the broadest becomes the main role). */
+  let rolePermCount = {};
+
+  /** Role names for a staff member, main role first. */
+  const roleNamesOf = (s) => (staffRoles[s.id] || [s.role_id])
+    .map((id) => roleRows.find((r) => r.id === id)?.name || titleCase(id));
+
+  /** Tick boxes for choosing roles; [chosen] are ticked. */
+  const rolePicker = (prefix, chosen) => `<fieldset class="field role-picker"><legend>Roles *</legend>
+    ${roleRows.map((r) => `<label class="check-row"><input type="checkbox" class="${esc(prefix)}-role" value="${esc(r.id)}" ${chosen.includes(r.id) ? 'checked' : ''}>
+      <span><b>${esc(r.name)}</b>${r.description ? `<span class="cell-sub">${esc(r.description)}</span>` : ''}</span></label>`).join('')}
+    <span class="hint">Tick more than one to combine them: the person may do everything any of their roles allows.</span></fieldset>`;
+
+  /** The ticked roles, broadest first (that one is shown as their main role). */
+  const pickedRoles = (prefix) => [...document.querySelectorAll(`.${prefix}-role:checked`)]
+    .map((box) => box.value)
+    .sort((a, b) => (rolePermCount[b] || 0) - (rolePermCount[a] || 0));
 
   RENDER.staff = async () => {
-    const [staff, roles, rolePerms, perms] = await Promise.all([
+    const [staff, roles, rolePerms, perms, held] = await Promise.all([
       q(sb.from('admin_users').select('*').order('created_at', { ascending: true })),
       q(sb.from('admin_roles').select('*').order('name')),
       q(sb.from('admin_role_permissions').select('*')),
       q(sb.from('admin_permissions').select('*').order('id')),
+      q(sb.from('admin_user_roles').select('admin_user_id, role_id')),
     ]);
     staffRows = staff;
     roleRows = roles;
-    const roleName = Object.fromEntries(roles.map((r) => [r.id, r.name]));
+    rolePermCount = {};
+    rolePerms.forEach((rp) => { rolePermCount[rp.role_id] = (rolePermCount[rp.role_id] || 0) + 1; });
+    staffRoles = Object.fromEntries(staff.map((s) => [s.id, [...new Set([s.role_id,
+      ...held.filter((h) => h.admin_user_id === s.id).map((h) => h.role_id)])]]));
     const manage = can('employees.manage');
     const has = new Set(rolePerms.map((rp) => `${rp.role_id}|${rp.permission_id}`));
 
     const table = `<div class="table-wrap"><table class="table"><thead><tr>
-      <th>Staff member</th><th>Role</th><th>Status</th><th class="hide-sm">Login</th><th class="hide-sm">Employee ID</th><th></th></tr></thead><tbody>
+      <th>Staff member</th><th>Roles</th><th>Status</th><th class="hide-sm">Login</th><th class="hide-sm">Employee ID</th><th></th></tr></thead><tbody>
       ${staff.map((s) => `<tr>
         <td>${personCell({ full_name: s.full_name }, s.id, s.email)}</td>
-        <td>${esc(roleName[s.role_id] || s.role_id)}</td>
+        <td>${roleNamesOf(s).map((n, i) => (i === 0 ? esc(n) : `<div class="cell-sub">+ ${esc(n)}</div>`)).join('')}</td>
         <td>${s.status === 'active' ? badge('Active', 'green') : statusBadge(s.status)}</td>
         <td class="hide-sm">${s.auth_user_id ? badge('Linked', 'teal') : badge('No login yet', 'amber')}</td>
         <td class="hide-sm mono">${esc(s.employee_id)}</td>
@@ -4313,7 +4419,7 @@
       body: `
         <div class="field"><label for="invName">Full name *</label><input class="input" id="invName"></div>
         <div class="field"><label for="invEmail">Email *</label><input class="input" type="email" id="invEmail"></div>
-        <div class="field"><label for="invRole">Role *</label><select class="select" id="invRole">${roleRows.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}</select></div>
+        ${rolePicker('inv', [])}
         <p class="note" style="margin:0">A new email gets an invitation with a link to set a password. If the email already has a DoggyJi account that signs in with Google, that account is linked instead and no email is sent: staff sign in with a password only, so give them one with <b>Reset password</b> on their row. An existing password-only account is refused, because it does not prove the email is theirs.</p>`,
       foot: '<button class="btn btn-ghost" data-action="close-modal">Cancel</button><button class="btn btn-primary" data-action="m" data-id="send">Send invite</button>',
       handlers: {
@@ -4321,8 +4427,10 @@
           const full_name = $('#invName').value.trim();
           const email = $('#invEmail').value.trim().toLowerCase();
           if (!full_name || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast('Enter a name and a valid email.', 'warning'); return; }
+          const role_ids = pickedRoles('inv');
+          if (!role_ids.length) { toast('Choose at least one role.', 'warning'); return; }
           await busy(btn, async () => {
-            const result = await act('staff.invite', 'new', { full_name, email, role_id: $('#invRole').value, redirect_to: location.origin + location.pathname });
+            const result = await act('staff.invite', 'new', { full_name, email, role_ids, redirect_to: location.origin + location.pathname });
             closeModal();
             toast(result.invited
               ? `Invitation sent to ${email}.`
@@ -4369,7 +4477,7 @@
       body: `
         <div class="field"><label for="crName">Full name *</label><input class="input" id="crName"></div>
         <div class="field"><label for="crEmail">Email *</label><input class="input" type="email" id="crEmail"></div>
-        <div class="field"><label for="crRole">Role *</label><select class="select" id="crRole">${roleRows.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}</select></div>
+        ${rolePicker('cr', [])}
         <p class="note" style="margin:0">Makes their login now, with no email sent. You get a temporary password to give them; at their first sign-in they must choose their own. Use this when invitation emails do not arrive. An email that already has a DoggyJi account is refused — use Invite for those.</p>`,
       foot: '<button class="btn btn-ghost" data-action="close-modal">Cancel</button><button class="btn btn-primary" data-action="m" data-id="create">Create account</button>',
       handlers: {
@@ -4377,8 +4485,10 @@
           const full_name = $('#crName').value.trim();
           const email = $('#crEmail').value.trim().toLowerCase();
           if (!full_name || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast('Enter a name and a valid email.', 'warning'); return; }
+          const role_ids = pickedRoles('cr');
+          if (!role_ids.length) { toast('Choose at least one role.', 'warning'); return; }
           await busy(btn, async () => {
-            const r = await act('staff.create', 'new', { full_name, email, role_id: $('#crRole').value });
+            const r = await act('staff.create', 'new', { full_name, email, role_ids });
             renderCurrent();
             showTempPassword({ title: 'Account created', email, password: r.temp_password, expires: r.temp_password_expires_at });
           });
@@ -4394,7 +4504,7 @@
       title: s.full_name,
       subtitle: s.email,
       body: `
-        <div class="field"><label for="stRole">Role</label><select class="select" id="stRole">${roleRows.map((r) => `<option value="${esc(r.id)}" ${r.id === s.role_id ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}</select></div>
+        ${rolePicker('st', staffRoles[s.id] || [s.role_id])}
         <div class="field"><label for="stStatus">Status</label><select class="select" id="stStatus">${[['active', 'Active'], ['suspended', 'Suspended'], ['disabled', 'Disabled']]
     .map(([v, l]) => `<option value="${v}" ${v === s.status ? 'selected' : ''}>${l}</option>`).join('')}</select>
           <span class="hint">Suspended or disabled staff cannot use the portal. Their sign-in still works for the app.</span></div>`,
@@ -4415,7 +4525,10 @@
         },
         save: async (btn) => {
           const changes = {};
-          if ($('#stRole').value !== s.role_id) changes.role_id = $('#stRole').value;
+          const role_ids = pickedRoles('st');
+          if (!role_ids.length) { toast('Choose at least one role.', 'warning'); return; }
+          const had = [...(staffRoles[s.id] || [s.role_id])].sort().join();
+          if ([...role_ids].sort().join() !== had) changes.role_ids = role_ids;
           if ($('#stStatus').value !== s.status) changes.status = $('#stStatus').value;
           if (!Object.keys(changes).length) { closeModal(); return; }
           await busy(btn, async () => {
