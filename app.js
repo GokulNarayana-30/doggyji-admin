@@ -1143,7 +1143,7 @@
         <th>Reported user</th><th>Reason</th><th class="hide-sm">Reported by</th><th>Filed</th><th>Status</th><th></th></tr></thead><tbody>
         ${list.map((r) => `<tr>
           <td>${personCell(reportPeople[r.reported_id], r.reported_id)}</td>
-          <td><div class="cell-main">${esc(titleCase(r.reason))}</div>${r.details ? `<div class="cell-sub cell-clip">${esc(r.details)}</div>` : ''}</td>
+          <td><div class="cell-main">${esc(titleCase(r.reason))}${r.booking_id ? ` ${badge('Booking', 'blue')}` : ''}</div>${r.details ? `<div class="cell-sub cell-clip">${esc(r.details)}</div>` : ''}</td>
           <td class="hide-sm">${personCell(reportPeople[r.reporter_id], r.reporter_id)}</td>
           <td class="nowrap" title="${esc(fmtDateTime(r.created_at))}">${esc(ago(r.created_at))}</td>
           <td>${statusBadge(r.status)}</td>
@@ -1177,6 +1177,7 @@
           <div class="detail"><div class="k">Status</div><div class="v">${statusBadge(r.status)} ${suspended ? badge('Account suspended', 'red') : ''}</div></div>
           <div class="detail"><div class="k">Reports against this user</div><div class="v">${esc(prior ?? '—')}</div></div>
           ${r.chat_id ? `<div class="detail full"><div class="k">From chat</div><div class="v mono">${esc(r.chat_id)}</div></div>` : ''}
+          ${r.booking_id ? `<div class="detail full"><div class="k">About a booking</div><div class="v">${can('bookings.view', 'bookings.manage') ? '<button class="btn btn-outline btn-sm" data-action="m" data-id="booking">Open the booking</button>' : esc(shortId(r.booking_id))}</div></div>` : ''}
           <div class="detail full"><div class="k">What they said</div><div class="quote">${esc(r.details || 'No details given.')}</div></div>
           ${r.reviewed_at ? `<div class="detail full"><div class="k">Reviewed</div><div class="v">${esc(r.reviewed_by || '')} · ${esc(fmtDateTime(r.reviewed_at))}${r.resolution ? `<div class="quote" style="margin-top:6px">${esc(r.resolution)}</div>` : ''}</div></div>` : ''}
         </div>
@@ -1192,6 +1193,7 @@
         ${manage && closed ? `<button class="btn btn-outline" data-action="m" data-id="reopen">Reopen</button>` : ''}`,
       handlers: {
         user: () => { closeModal(); openUser(r.reported_id); },
+        booking: () => { closeModal(); ACTIONS['open-booking'](r.booking_id); },
         suspend: async (btn) => {
           const reason = await confirmBox({
             title: 'Suspend this account?',
@@ -1888,6 +1890,26 @@
     const pricesHtml = services.length
       ? services.map((x) => `${esc(titleCase(x.service_type))}: <b>${esc(money(x.price_rate))}</b> ${esc(x.unit || '')}${x.is_active ? '' : ` ${badge('Off', 'slate')}`}`).join('<br>')
       : '—';
+    // A photo is required before approval (5 Dec 2026); admin-action refuses
+    // without one, so the button is replaced by what to do instead.
+    const photo = safeUrl(p.photo_url);
+    // Schedule, time off, UPI ID and cancellations (5 Dec 2026, item Y).
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const [timeOff, payment, providerCancels] = await Promise.all([
+      sb.from('provider_time_off').select('start_date, end_date').eq('provider_id', p.id).gte('end_date', today).order('start_date').then((r) => r.data || []),
+      sb.from('provider_payment_details').select('upi_id').eq('provider_id', p.id).maybeSingle().then((r) => r.data),
+      countOf('service_bookings', (b) => b.eq('provider_id', p.id).eq('cancel_reason', 'provider_cancelled')),
+    ]);
+    const WEEKDAYS = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const workDays = (p.work_days || []).length === 7 ? 'Every day' : (p.work_days || []).map((d) => WEEKDAYS[d] || '').join(', ');
+    const gallery = (p.gallery_urls || []).map(safeUrl).filter(Boolean);
+    const canRemovePhotos = can('reports.manage', 'providers.suspend');
+    const trust = [
+      p.verification_status === 'approved' ? badge('Verified', 'green') : '',
+      p.police_verified ? badge('Police verified', 'teal') : '',
+      p.safety_quiz_passed ? badge('Safety quiz passed', 'teal') : '',
+      ...(p.badges || []).map((b) => badge(PROVIDER_BADGE_NAMES[b] || titleCase(b), 'purple')),
+    ].filter(Boolean).join(' ');
 
     openModal({
       title: p.full_name || 'Provider',
@@ -1895,14 +1917,24 @@
       wide: true,
       body: `
         <div class="detail-grid">
+          <div class="detail full"><div class="k">Profile photo</div><div class="v">${photo
+            ? `<a href="${esc(photo)}" target="_blank" rel="noopener noreferrer"><img src="${esc(photo)}" alt="Profile photo of ${esc(p.full_name || 'the provider')}" style="width:96px;height:96px;object-fit:cover;border-radius:50%"></a>`
+            : `${badge('No photo', 'red')} <span class="note">They must add one before you can approve. Use Request changes.</span>`}</div></div>
           <div class="detail"><div class="k">City / area</div><div class="v">${esc(p.city || '—')}${p.area ? `, ${esc(p.area)}` : ''}</div></div>
           <div class="detail"><div class="k">Experience</div><div class="v">${esc(p.years_experience ?? 0)} years · ${esc(p.completed_jobs ?? 0)} jobs · ★ ${esc(p.rating ?? 0)}</div></div>
           <div class="detail"><div class="k">Email</div><div class="v">${esc(person?.email || '—')}</div></div>
           <div class="detail"><div class="k">Phone</div><div class="v">${esc(person?.phone || '—')}</div></div>
           <div class="detail"><div class="k">Services</div><div class="v">${esc((p.service_types || []).map(titleCase).join(', ') || '—')}</div></div>
           <div class="detail"><div class="k">Pets accepted</div><div class="v">${esc((p.pets_accepted || []).map(titleCase).join(', ') || '—')}</div></div>
-          <div class="detail"><div class="k">Claims (self-declared)</div><div class="v">${p.claimed_quiz_passed || p.safety_quiz_passed ? badge('Safety quiz', 'teal') : ''} ${p.claimed_police_verified || p.police_verified ? badge('Police verification', 'teal') : ''} ${!(p.claimed_quiz_passed || p.safety_quiz_passed || p.claimed_police_verified || p.police_verified) ? '—' : ''}</div></div>
+          <div class="detail"><div class="k">Trust badges</div><div class="v">${trust || '—'}${p.claimed_police_verified && !p.police_verified ? `<div class="cell-sub">Says they have a police certificate: verify it below to show the badge.</div>` : ''}</div></div>
           <div class="detail"><div class="k">Prices (what bookings charge)</div><div class="v">${pricesHtml}</div></div>
+          <div class="detail"><div class="k">Works</div><div class="v">${esc(workDays || '—')}<div class="cell-sub">${esc((p.time_slots || []).join(', '))}</div><div class="cell-sub">Daycare and boarding: up to ${esc(p.daily_capacity ?? 1)} pets a day</div></div></div>
+          <div class="detail"><div class="k">Time off ahead</div><div class="v">${timeOff.length ? timeOff.map((t) => esc(t.start_date === t.end_date ? fmtDate(t.start_date) : `${fmtDate(t.start_date)} – ${fmtDate(t.end_date)}`)).join('<br>') : '—'}</div></div>
+          <div class="detail"><div class="k">UPI ID (shown to customers once confirmed)</div><div class="v mono">${esc(payment?.upi_id || '—')}</div></div>
+          <div class="detail"><div class="k">Bookings they cancelled</div><div class="v">${esc(providerCancels ?? '—')}</div></div>
+          ${gallery.length ? `<div class="detail full"><div class="k">Gallery (public)</div><div class="v" style="display:flex;flex-wrap:wrap;gap:8px">${gallery.map((u, i) => `<div style="text-align:center">
+            <a href="${esc(u)}" target="_blank" rel="noopener noreferrer"><img src="${esc(u)}" alt="Gallery photo ${i + 1}" style="width:96px;height:96px;object-fit:cover;border-radius:8px"></a>
+            ${canRemovePhotos ? `<div><button class="btn btn-ghost btn-sm" data-action="m" data-id="${esc(`gal-rm:${i}`)}">Remove</button></div>` : ''}</div>`).join('')}</div></div>` : ''}
           ${p.bio ? `<div class="detail full"><div class="k">Bio</div><div class="quote">${esc(p.bio)}</div></div>` : ''}
           ${p.rejection_reason ? `<div class="detail full"><div class="k">${p.verification_status === 'pending' ? 'Changes asked for' : 'Reason given'}</div><div class="quote">${esc(p.rejection_reason)}</div></div>` : ''}
         </div>
@@ -1920,19 +1952,22 @@
         <p class="note">Opening a document creates a link that works for 2 minutes and is recorded in the audit log.</p>`,
       foot: `
         ${can('providers.suspend') && p.verification_status === 'approved' ? '<button class="btn btn-danger-outline left" data-action="m" data-id="suspend">Suspend</button>' : ''}
+        ${can('providers.approve') && p.verification_status === 'approved' ? '<button class="btn btn-outline" data-action="m" data-id="badges">Badges</button>' : ''}
         ${can('providers.reject') && p.verification_status !== 'rejected' ? '<button class="btn btn-outline" data-action="m" data-id="reject">Reject</button>' : ''}
         ${can('providers.request_changes') && p.verification_status !== 'pending' ? '<button class="btn btn-outline" data-action="m" data-id="changes">Back to pending</button>' : ''}
         ${can('providers.request_changes') && p.verification_status === 'pending' ? '<button class="btn btn-outline" data-action="m" data-id="changes">Request changes</button>' : ''}
-        ${can('providers.approve') && p.verification_status !== 'approved' ? '<button class="btn btn-success" data-action="m" data-id="approve">Approve</button>' : ''}`,
+        ${can('providers.approve') && p.verification_status !== 'approved' && photo ? '<button class="btn btn-success" data-action="m" data-id="approve">Approve</button>' : ''}`,
       handlers: new Proxy({
         approve: (btn) => decideProvider(btn, p, 'provider.approve', 'Approve this provider?', 'They appear in the app as a verified provider, and get a notification.', false),
         reject: (btn) => decideProvider(btn, p, 'provider.reject', 'Reject this application?', 'They will not appear in the app. They get a notification with your reason, and can apply again after 5 days.', true),
         changes: (btn) => decideProvider(btn, p, 'provider.request_changes', 'Ask for changes?', 'The application goes back to pending. They get a notification with what you write here, and see it on their application until you decide.', true),
         suspend: (btn) => decideProvider(btn, p, 'provider.suspend', 'Suspend this provider?', 'They are removed from the app’s provider directory and cannot apply again unless you approve them. They get a notification with your reason.', true),
+        badges: () => editProviderBadges(p),
       }, {
         get(target, key) {
           if (key in target) return target[key];
           const [kind, docId] = String(key).split(':');
+          if (kind === 'gal-rm') return (btn) => removeGalleryPhoto(btn, p, gallery[Number(docId)]);
           if (kind === 'doc-view') return () => openDocument(docId);
           if (kind === 'doc-ok') return (btn) => setDocument(btn, docId, 'verified', p.id);
           if (kind === 'doc-no') return (btn) => setDocument(btn, docId, 'rejected', p.id);
@@ -1941,6 +1976,46 @@
       }),
     });
   };
+
+  // Badges staff award by hand (admin-action PROVIDER_BADGES). "Verified"
+  // comes from approval and "Police verified" from a verified police certificate.
+  const PROVIDER_BADGE_NAMES = { pro: 'Pro', firstAidCertified: 'First Aid' };
+
+  function editProviderBadges(p) {
+    const has = new Set(p.badges || []);
+    openModal({
+      title: 'Badges',
+      subtitle: p.full_name || 'Provider',
+      body: `${Object.entries(PROVIDER_BADGE_NAMES).map(([key, label]) => `<label class="check-row" style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+          <input type="checkbox" data-badge="${esc(key)}" ${has.has(key) ? 'checked' : ''}> ${esc(label)}</label>`).join('')}
+        <p class="note" style="margin:0">Pet parents see these on the provider’s profile. Give Pro for a proven record, First Aid when you have seen a pet first-aid certificate. The provider is told about a new badge. Police verified follows their police certificate below.</p>`,
+      foot: '<button class="btn btn-ghost" data-action="close-modal">Cancel</button><button class="btn btn-primary" data-action="m" data-id="save">Save</button>',
+      handlers: {
+        save: async (btn) => {
+          const badges = [...document.querySelectorAll('[data-badge]')].filter((x) => x.checked).map((x) => x.dataset.badge);
+          await busy(btn, async () => {
+            await act('provider.badges.set', p.id, { badges });
+            toast('Badges saved.', 'success');
+            closeModal(); renderCurrent();
+          });
+        },
+      },
+    });
+  }
+
+  async function removeGalleryPhoto(btn, p, url) {
+    if (!url) return;
+    const reason = await confirmBox({
+      title: 'Remove this photo?', message: 'It comes off the provider’s public profile, and they are told why.',
+      confirmLabel: 'Remove', tone: 'danger', field: { label: 'Reason', required: true, placeholder: 'e.g. Shows a person’s face; not their space' },
+    });
+    if (reason == null) return;
+    await busy(btn, async () => {
+      await act('provider.gallery.remove', p.id, { url, reason });
+      toast('Photo removed. The provider was told.', 'success');
+      closeModal(); renderCurrent();
+    });
+  }
 
   async function decideProvider(btn, p, action, title, message, needReason) {
     const reason = await confirmBox({
@@ -1977,8 +2052,11 @@
       : '';
     if (reason == null) return;
     await busy(btn, async () => {
-      await act('provider.document.set_status', docId, { status, reason: reason || null });
-      toast('Document updated.', 'success');
+      const r = await act('provider.document.set_status', docId, { status, reason: reason || null });
+      toast(r?.police_verified === true ? 'Certificate verified. The provider now shows Police verified.'
+        : r?.police_verified === false ? 'Certificate rejected. The provider does not show Police verified.'
+          : 'Document updated.', 'success');
+      renderCurrent();
       closeModal();
       ACTIONS['open-provider'](providerId);
     });
@@ -2022,18 +2100,75 @@
       <th>When</th><th>Customer</th><th>Provider</th><th>Service</th><th>Price</th><th>Status</th><th></th></tr></thead><tbody>
       ${list.map((b) => `<tr>
         <td class="nowrap"><div class="cell-main">${esc(fmtDate(b.booking_date))}</div><div class="cell-sub">${esc(b.time_slot || '')}</div></td>
-        <td>${personCell(people[b.customer_id], b.customer_id, b.pet_id ? `for ${pets[b.pet_id] || 'a pet'}` : undefined)}</td>
+        <td>${personCell(people[b.customer_id], b.customer_id, bookingPetNames(b, pets) ? `for ${bookingPetNames(b, pets)}` : undefined)}</td>
         <td>${esc(b.service_providers?.full_name || `Provider ${shortId(b.provider_id)}`)}</td>
         <td>${esc(titleCase(b.service_type))}</td>
-        <td>${esc(money(b.total_price))}<div class="cell-sub">${esc(titleCase(b.payment_status || ''))}</div></td>
+        <td>${esc(money(b.total_price))}<div class="cell-sub">${esc(b.payment_status === 'paid' ? `Paid${b.payment_method ? ` (${b.payment_method === 'upi' ? 'UPI' : b.payment_method})` : ''}` : titleCase(b.payment_status || ''))}</div></td>
         <td>${statusBadge(b.status)}</td>
-        <td class="actions">${can('bookings.manage') && bookingMoves(b).length ? `<button class="btn btn-outline btn-sm" data-action="edit-booking" data-id="${esc(b.id)}">Change status</button>` : ''}</td>
+        <td class="actions"><button class="btn btn-ghost btn-sm" data-action="open-booking" data-id="${esc(b.id)}">Details</button>${can('bookings.manage') && bookingMoves(b).length ? ` <button class="btn btn-outline btn-sm" data-action="edit-booking" data-id="${esc(b.id)}">Change status</button>` : ''}</td>
       </tr>`).join('')}</tbody></table></div>`
       : emptyHtml('📅', term ? 'No matching bookings' : 'No bookings', term ? 'Try another name, email or phone.' : 'Bookings made in the app’s Pet Services section appear here.');
 
     return `<div class="toolbar">${tabs}<span class="grow"></span>${searchBox('bookings', 'Search customer or provider')}</div><div class="card">${table}</div>${pager}`;
   };
   AFTER.bookings = () => wireSearch('bookings');
+
+  /** The pets on a booking: its own copy (pet_info), else the pets table. */
+  function bookingPetNames(b, pets = {}) {
+    const fromInfo = Array.isArray(b.pet_info) ? b.pet_info.map((x) => x?.name).filter(Boolean) : [];
+    if (fromInfo.length) return fromInfo.join(', ');
+    return b.pet_id ? (pets[b.pet_id] || 'a pet') : '';
+  }
+
+  const BOOKING_END_REASONS = {
+    expired: 'Expired: the provider didn’t reply in time',
+    provider_unavailable: 'The provider left or was suspended',
+    customer_unavailable: 'The customer’s account closed',
+    service_removed: 'The provider stopped offering it',
+    provider_cancelled: 'Cancelled by the provider',
+    rescheduled: 'Moved by the customer to new days',
+  };
+
+  /** One booking in full: pets, address, days, payment, why it ended. Opened
+   *  from Bookings and from a report about a booking (disputes). */
+  ACTIONS['open-booking'] = async (id) => {
+    const { data: b, error } = await sb.from('service_bookings')
+      .select('*, service_providers!provider_id ( full_name, user_id )').eq('id', id).maybeSingle();
+    if (error || !b) { toast(error ? error.message : 'That booking no longer exists.', 'error'); return; }
+    if (!bookingRows.some((x) => x.id === b.id)) bookingRows.push(b);
+    const people = await profilesFor([b.customer_id, b.service_providers?.user_id].filter(Boolean));
+    const customer = people[b.customer_id];
+    const pets = Array.isArray(b.pet_info) ? b.pet_info : [];
+    const days = (b.service_days || []).map((d) => fmtDate(d)).join(', ');
+    const petLine = (x) => [x.species === 'cat' ? 'Cat' : 'Dog', x.breed, x.gender, x.age_years != null ? `${x.age_years} yrs` : '',
+      x.weight_kg != null ? `${x.weight_kg} kg` : '', x.vaccinated ? 'vaccinated' : '', x.neutered ? 'neutered' : '',
+      x.on_medication ? 'on medication' : '', (x.allergies || []).length ? `allergies: ${x.allergies.join(', ')}` : '']
+      .filter(Boolean).join(' · ');
+    const reports = await countOf('user_reports', (q) => q.eq('booking_id', b.id));
+    openModal({
+      title: `${titleCase(b.service_type)} · ${fmtDate(b.booking_date)}`,
+      subtitle: `${b.status} · requested ${fmtDateTime(b.created_at)}`,
+      wide: true,
+      body: `<div class="detail-grid">
+          <div class="detail"><div class="k">Customer</div><div class="v">${personCell(customer, b.customer_id)}</div></div>
+          <div class="detail"><div class="k">Provider</div><div class="v">${personCell(people[b.service_providers?.user_id] || { full_name: b.service_providers?.full_name }, b.service_providers?.user_id || '')}</div></div>
+          <div class="detail"><div class="k">Days (${esc(b.quantity)})</div><div class="v">${esc(days || fmtDate(b.booking_date))}<div class="cell-sub">${esc(b.time_slot || '')}</div></div></div>
+          <div class="detail"><div class="k">Price</div><div class="v">${esc(money(b.total_price))}<div class="cell-sub">${esc(b.payment_status === 'paid' ? `Marked paid${b.payment_method ? ` by ${b.payment_method === 'upi' ? 'UPI' : b.payment_method}` : ''}${b.paid_at ? ` on ${fmtDateTime(b.paid_at)}` : ''}` : 'Not marked paid')}</div></div></div>
+          <div class="detail full"><div class="k">Pets (${esc(b.pet_count ?? 1)})</div><div class="v">${pets.length ? pets.map((x) => `<div><b>${esc(x.name || 'Pet')}</b> <span class="cell-sub">${esc(petLine(x))}</span></div>`).join('') : esc(bookingPetNames(b) || '—')}</div></div>
+          ${b.service_address ? `<div class="detail full"><div class="k">Address</div><div class="quote">${esc(b.service_address)}</div></div>` : ''}
+          ${b.notes ? `<div class="detail full"><div class="k">Notes from the customer</div><div class="quote">${esc(b.notes)}</div></div>` : ''}
+          ${b.status === 'cancelled' ? `<div class="detail full"><div class="k">Why it ended</div><div class="v">${esc(BOOKING_END_REASONS[b.cancel_reason] || 'Cancelled or declined by a person')}${b.cancel_note ? `<div class="quote" style="margin-top:6px">${esc(b.cancel_note)}</div>` : ''}</div></div>` : ''}
+          ${b.rescheduled_from ? `<div class="detail full"><div class="k">Moved from</div><div class="v"><button class="btn btn-ghost btn-sm" data-action="m" data-id="from">Open the earlier booking</button></div></div>` : ''}
+          <div class="detail"><div class="k">Reports about this booking</div><div class="v">${esc(reports ?? '—')}</div></div>
+        </div>
+        <p class="note" style="margin:0">Payment for services is arranged between the customer and the provider; Doggy Ji takes no money. For a dispute, read the report, message both sides from Support, and change the status here if needed.</p>`,
+      foot: `<button class="btn btn-ghost" data-action="close-modal">Close</button>${can('bookings.manage') && bookingMoves(b).length ? '<button class="btn btn-primary" data-action="m" data-id="edit">Change status</button>' : ''}`,
+      handlers: {
+        edit: () => { closeModal(); ACTIONS['edit-booking'](b.id); },
+        from: () => { closeModal(); ACTIONS['open-booking'](b.rescheduled_from); },
+      },
+    });
+  };
 
   /**
    * What staff may change a booking to, mirroring admin-action: confirm only a
