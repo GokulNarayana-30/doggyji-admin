@@ -386,6 +386,7 @@ html[data-env="staging"] body::before {
 }
 .banner-preview > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 0; }
 .banner-preview::before { content: ''; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to right, rgba(0, 0, 0, .72), rgba(0, 0, 0, .25)); }
+.banner-preview.plain::before { content: none; }
 .banner-preview > :not(img) { position: relative; z-index: 2; }
 .banner-preview h4 { font-size: 18px; line-height: 1.2; }
 .banner-preview p { font-size: 12px; opacity: .9; }

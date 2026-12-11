@@ -2875,7 +2875,10 @@
   function bannerPreview(b) {
     const img = safeUrl(b.image_url);
     const opens = !!b.route_url;
-    return `<div class="banner-preview">${img ? `<img src="${esc(img)}" alt="" loading="lazy">` : ''}
+    // No title or subtitle: the picture is shown as it is, without the dark
+    // shade (the app does the same from build 8).
+    const plain = !b.title && !b.subtitle;
+    return `<div class="banner-preview${plain ? ' plain' : ''}">${img ? `<img src="${esc(img)}" alt="" loading="lazy">` : ''}
       ${b.title ? `<h4>${esc(b.title)}</h4>` : ''}${b.subtitle ? `<p>${esc(b.subtitle)}</p>` : ''}
       ${b.cta_text && opens ? `<span class="cta">${esc(b.cta_text)}</span>` : ''}</div>`;
   }
