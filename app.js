@@ -2876,7 +2876,7 @@
     const img = safeUrl(b.image_url);
     const opens = !!b.route_url;
     return `<div class="banner-preview">${img ? `<img src="${esc(img)}" alt="" loading="lazy">` : ''}
-      <h4>${esc(b.title || 'Banner title')}</h4>${b.subtitle ? `<p>${esc(b.subtitle)}</p>` : ''}
+      ${b.title ? `<h4>${esc(b.title)}</h4>` : ''}${b.subtitle ? `<p>${esc(b.subtitle)}</p>` : ''}
       ${b.cta_text && opens ? `<span class="cta">${esc(b.cta_text)}</span>` : ''}</div>`;
   }
 
@@ -2928,13 +2928,13 @@
       body: `
         <div id="bnPreview" class="banner-edit-preview">${bannerPreview(b)}</div>
         <div class="field-row">
-          <div class="field"><label for="bnTitle">Title *</label><input class="input" id="bnTitle" maxlength="60" value="${esc(b.title)}"></div>
+          <div class="field"><label for="bnTitle">Title <span class="hint">(optional; leave empty when the picture has its own words)</span></label><input class="input" id="bnTitle" maxlength="60" value="${esc(b.title)}"></div>
           <div class="field"><label for="bnSubtitle">Subtitle</label><input class="input" id="bnSubtitle" maxlength="90" value="${esc(b.subtitle || '')}"></div>
         </div>
         <div class="field"><label for="bnFile">Image *</label>
           <div class="image-drop"><img id="bnThumb" src="${esc(safeUrl(b.image_url))}" alt="" ${safeUrl(b.image_url) ? '' : 'hidden'}>
             <div class="grow"><input type="file" id="bnFile" accept="image/png,image/jpeg,image/webp">
-            <div class="hint">PNG, JPG or WebP, up to 2 MB. The app shows it at 2 : 1 (e.g. 1536 × 768), under the title in white.</div></div></div>
+            <div class="hint">PNG, JPG or WebP, up to 2 MB. The app shows it at 2 : 1 (e.g. 1536 × 768), under the title in white (if there is one).</div></div></div>
           <input class="input" id="bnImage" placeholder="…or paste an https:// image URL" value="${esc(b.image_url || '')}" style="margin-top:8px"></div>
         <div class="field-row">
           <div class="field"><label for="bnRouteKind">Opens when tapped</label>${linkPickerHtml('bnRoute', b.route_url || '', 'Nothing (picture only)')}
@@ -2956,7 +2956,6 @@
           const fields = read();
           const link = linkPickerRead('bnRoute');
           if (link.error) { toast(link.error, 'warning'); return; }
-          if (!fields.title) { toast('Add a title.', 'warning'); return; }
           if (!safeUrl(fields.image_url)) { toast('Add an image (upload one or paste an https:// URL).', 'warning'); return; }
           if (fields.starts_at && fields.ends_at && fields.ends_at <= fields.starts_at) { toast('“Show until” must be after “Show from”.', 'warning'); return; }
           await busy(btn, async () => {
