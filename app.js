@@ -723,7 +723,8 @@
     users: { filter: 'all', q: '', page: 0 },
     providers: { page: 0, status: 'pending' },
     bookings: { page: 0, status: 'all', q: '' },
-    directory: { page: 0, kind: 'vet_clinics', status: 'pending', q: '' },
+    directory: { page: 0, kind: 'blood_banks', status: 'pending', q: '' },
+    stores: { page: 0, status: 'shown', q: '' },
     blood: { page: 0, tab: 'requests', status: 'active', q: '' },
     lost: { page: 0, status: 'open' },
     content: { tab: 'reviews', q: '', page: 0 },
@@ -764,8 +765,10 @@
         ]);
         return (a ?? 0) + (b ?? 0);
       } },
-    { id: 'cities', label: 'City requests', icon: '📍', section: 'Services', perms: ['clinics.view', 'clinics.approve', 'notifications.send'],
-      title: 'City requests', subtitle: 'Where people tapped “Tell me when” for clinics, blood banks and pet care',
+    { id: 'stores', label: 'Stores', icon: '🏪', section: 'Services', perms: ['stores.manage'],
+      title: 'Stores', subtitle: 'Shops that sell Doggy Ji products, shown in the app’s Store Finder' },
+    { id: 'cities', label: 'City requests', icon: '📍', section: 'Services', perms: ['clinics.view', 'clinics.approve', 'notifications.send', 'stores.manage'],
+      title: 'City requests', subtitle: 'Where people tapped “Tell me when” for stores, blood banks and pet care',
       count: () => countOf('service_interest', (b) => b.is('notified_at', null)), soft: true },
     { id: 'blood', label: 'Blood SOS', icon: '🩸', section: 'Emergency', perms: ['blood.view', 'blood.manage', 'blood.contact'],
       title: 'Blood SOS', subtitle: 'Emergency requests, donor responses and call requests',
@@ -980,7 +983,7 @@
       jobs.lost = countOf('lost_pet_alerts', (b) => b.eq('status', 'open')
         .gte('created_at', new Date(Date.now() - LOST_LIVE_MS).toISOString()));
     }
-    if (can('clinics.view', 'clinics.approve', 'notifications.send')) {
+    if (can('clinics.view', 'clinics.approve', 'notifications.send', 'stores.manage')) {
       jobs.cities = countOf('service_interest', (b) => b.is('notified_at', null));
     }
     if (can('notifications.send')) {
@@ -1514,6 +1517,7 @@
   // City requests: "Tell me when"
   // ════════════════════════════════════════════════════════════════════════════
   const INTEREST = {
+    stores: { label: 'Doggy Ji stores', one: 'store', table: 'stores', status: 'is_active' },
     clinics: { label: 'Vet clinics', one: 'vet clinic', table: 'vet_clinics', status: 'verification_status' },
     blood_banks: { label: 'Blood banks', one: 'blood bank', table: 'blood_banks', status: 'verification_status' },
     pet_services: { label: 'Pet care providers', one: 'pet care provider', table: 'service_providers', status: 'verification_status' },
@@ -1545,9 +1549,9 @@
         <td class="hide-sm nowrap" title="${esc(fmtDateTime(g.last))}">${esc(ago(g.last))}</td>
         <td class="actions">${can('notifications.send') && g.waiting ? `<button class="btn btn-outline btn-sm" data-action="city-notify" data-id="${esc(cityGroups.indexOf(g))}">Tell them…</button>` : ''}</td>
       </tr>`).join('')}</tbody></table></div>`
-      : emptyHtml('📍', 'No requests yet', 'When someone taps “Tell me when” on an empty clinic, blood bank or pet care screen, their city appears here.');
+      : emptyHtml('📍', 'No requests yet', 'When someone taps “Tell me when” on an empty store, blood bank or pet care screen, their city appears here.');
 
-    return `<div class="toolbar">${tabsHtml('cities', 'service', [['all', 'All'], ['clinics', 'Vet clinics'], ['blood_banks', 'Blood banks'], ['pet_services', 'Pet care']], s, counts)}</div>
+    return `<div class="toolbar">${tabsHtml('cities', 'service', [['all', 'All'], ['stores', 'Stores'], ['blood_banks', 'Blood banks'], ['pet_services', 'Pet care'], ['clinics', 'Vet clinics (builds up to 9)']], s, counts)}</div>
       <div class="card">${table}</div>
       <p class="note">The app promises these people “we’ll tell you”. Add or approve a listing in that city first, then press <strong>Tell them</strong>: each person gets one notification and an inbox message, once.</p>`;
   };
@@ -2336,6 +2340,9 @@
     const list = rows;
     const isClinic = kind === 'vet_clinics';
     const approve = can('clinics.approve');
+    // Waiting on each tab, so a clinic sent from an older build isn't missed.
+    const waiting = Object.fromEntries(await Promise.all(['blood_banks', 'vet_clinics'].map(async (t) =>
+      [t, (await countOf(t, (b) => b.eq('verification_status', 'pending'))) || null])));
 
     const table = list.length ? `<div class="table-wrap"><table class="table"><thead><tr>
       <th>Name</th><th>City</th><th class="hide-sm">Phone</th><th>${isClinic ? 'Specialties / hours' : 'Blood types'}</th><th class="hide-sm">Submitted by</th><th>Status</th><th></th></tr></thead><tbody>
@@ -2354,15 +2361,15 @@
           <button class="btn btn-ghost btn-sm" data-action="edit-listing" data-id="${esc(r.id)}">Edit</button>
           <button class="btn btn-ghost btn-sm" data-action="delete-listing" data-id="${esc(r.id)}">Remove</button>` : ''}</td>
       </tr>`).join('')}</tbody></table></div>`
-      : emptyHtml('🏥', status === 'pending' ? 'Nothing waiting for review' : 'Nothing here', 'Users submit clinics from Vet Finder and blood banks from the Blood Bank screen.');
+      : emptyHtml('🏥', status === 'pending' ? 'Nothing waiting for review' : 'Nothing here', 'Users submit blood banks from the Blood Bank screen. Clinics came from Vet Finder, which only builds up to 9 have.');
 
     return `<div class="toolbar">
-        ${tabsHtml('directory', 'kind', [['vet_clinics', 'Vet clinics'], ['blood_banks', 'Blood banks']], kind)}
+        ${tabsHtml('directory', 'kind', [['blood_banks', 'Blood banks'], ['vet_clinics', 'Vet clinics (builds up to 9)']], kind, waiting)}
         <span class="grow"></span>
         ${tabsHtml('directory', 'status', [['pending', 'Pending'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['all', 'All']], status, counts)}
         ${approve ? `<button class="btn btn-primary" data-action="edit-listing" data-id="new">+ Add ${isClinic ? 'clinic' : 'blood bank'}</button>` : ''}
       </div><div class="toolbar">${searchBox('directory', 'Search name, city, address or phone')}</div><div class="card">${table}</div>${pager}
-      <p class="note">Approved listings are shown to everyone in the app; pending and rejected ones only to the person who submitted them. Listings added here are approved straight away.</p>`;
+      <p class="note">Approved listings are shown to everyone in the app; pending and rejected ones only to the person who submitted them. Listings added here are approved straight away.${isClinic ? ' Build 10 and later show Store Finder instead of clinics: add shops under <strong>Stores</strong>.' : ''}</p>`;
   };
 
   AFTER.directory = () => wireSearch('directory');
@@ -2452,6 +2459,123 @@
           });
         },
       },
+    });
+  };
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // Stores: the shops in the app's Store Finder (stores, 20261214100000)
+  // ════════════════════════════════════════════════════════════════════════════
+  let storeRows = [];
+
+  RENDER.stores = async () => {
+    const { status } = state.stores;
+    const term = searchTerm(state.stores.q);
+    const { rows, counts, pager } = await queuePage('stores', 'stores', ['shown', 'hidden', 'all'], 'is_active', '*',
+      (q2, s) => q2.eq('is_active', s === 'shown'),
+      term ? (q2) => q2.or(ilikeAny(['name', 'city', 'address', 'phone'], term)) : null);
+    storeRows = rows;
+
+    const table = rows.length ? `<div class="table-wrap"><table class="table"><thead><tr>
+      <th>Store</th><th>City</th><th class="hide-sm">Phone</th><th class="hide-sm">Opening hours</th><th>Map position</th><th>In the app</th><th></th></tr></thead><tbody>
+      ${rows.map((r) => `<tr>
+        <td><div class="cell-main">${esc(r.name)}</div><div class="cell-sub cell-clip">${esc(r.address)}</div>${mapsLinkHtml(r)}</td>
+        <td>${esc(r.city)}</td>
+        <td class="hide-sm nowrap">${r.phone ? `<a href="tel:${esc(r.phone)}">${esc(r.phone)}</a>` : '—'}</td>
+        <td class="hide-sm">${esc(r.operating_hours || '—')}</td>
+        <td>${r.lat != null ? badge('Set', 'green') : badge('Missing', 'amber')}</td>
+        <td>${r.is_active ? badge('Shown', 'green') : badge('Hidden', 'slate')}</td>
+        <td class="actions">
+          <button class="btn btn-ghost btn-sm" data-action="edit-store" data-id="${esc(r.id)}">Edit</button>
+          <button class="btn btn-outline btn-sm" data-action="show-store" data-id="${esc(`${r.id}|${r.is_active ? 'hide' : 'show'}`)}">${r.is_active ? 'Hide' : 'Show'}</button>
+          <button class="btn btn-ghost btn-sm" data-action="delete-store" data-id="${esc(r.id)}">Remove</button></td>
+      </tr>`).join('')}</tbody></table></div>`
+      : emptyHtml('🏪', term ? 'No matching stores' : status === 'hidden' ? 'No hidden stores' : 'No stores yet',
+        term ? 'Try a name, city, address or phone.' : 'Add the shops that sell Doggy Ji. Until then the app says “Updating soon” and offers “Tell me when” and the online shop.');
+
+    return `<div class="toolbar">
+        ${tabsHtml('stores', 'status', [['shown', 'Shown'], ['hidden', 'Hidden'], ['all', 'All']], status, counts)}
+        <span class="grow"></span>
+        <button class="btn btn-primary" data-action="edit-store" data-id="new">+ Add store</button>
+      </div><div class="toolbar">${searchBox('stores', 'Search name, city, address or phone')}</div><div class="card">${table}</div>${pager}
+      <p class="note">Shown in the app straight away, nearest first. A store with no map position is still listed, but after the others and with no distance. Store Finder is in build 10 and later.</p>`;
+  };
+
+  AFTER.stores = () => wireSearch('stores');
+
+  ACTIONS['edit-store'] = (id) => {
+    const r = id === 'new' ? { is_active: true } : storeRows.find((x) => x.id === id);
+    if (!r) return;
+    const where = r.lat != null && r.lng != null ? `${r.lat}, ${r.lng}` : '';
+    openModal({
+      title: id === 'new' ? 'Add a store' : `Edit ${r.name}`,
+      subtitle: id === 'new' ? 'A shop that sells Doggy Ji products.' : '',
+      wide: true,
+      body: `
+        <div class="field-row">
+          <div class="field"><label for="stName">Shop name *</label><input class="input" id="stName" maxlength="120" value="${esc(r.name || '')}"></div>
+          <div class="field"><label for="stCity">City *</label><input class="input" id="stCity" maxlength="80" list="stCities" value="${esc(r.city || '')}">
+            <datalist id="stCities">${APP_CITIES.map((c) => `<option value="${esc(c)}">`).join('')}</datalist></div>
+        </div>
+        <div class="field"><label for="stAddress">Address *</label><input class="input" id="stAddress" maxlength="300" value="${esc(r.address || '')}" placeholder="Shop number, street, area, PIN code"></div>
+        <div class="field-row">
+          <div class="field"><label for="stPhone">Phone</label><input class="input" id="stPhone" maxlength="30" value="${esc(r.phone || '')}" placeholder="+91 …"></div>
+          <div class="field"><label for="stHours">Opening hours</label><input class="input" id="stHours" maxlength="120" value="${esc(r.operating_hours || '')}" placeholder="Mon–Sat 10 am – 8 pm"></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label for="stMaps">Google Maps link</label><input class="input" id="stMaps" maxlength="500" value="${esc(r.maps_url || '')}" placeholder="https://maps.app.goo.gl/…">
+            <span class="hint">In Google Maps: Share → Copy link. “Directions” in the app opens it.</span></div>
+          <div class="field"><label for="stWhere">Map position (latitude, longitude)</label><input class="input" id="stWhere" value="${esc(where)}" placeholder="12.9716, 77.5946">
+            <span class="hint">In Google Maps on a computer, right-click the shop and click the two numbers to copy them. Needed for “nearest first”.</span></div>
+        </div>
+        <label class="check"><input type="checkbox" id="stShown" ${r.is_active ? 'checked' : ''}> Show in the app</label>`,
+      foot: `<button class="btn btn-ghost" data-action="close-modal">Cancel</button><button class="btn btn-primary" data-action="m" data-id="save">${id === 'new' ? 'Add store' : 'Save changes'}</button>`,
+      handlers: {
+        save: async (btn) => {
+          const val = (sel) => $(sel).value.trim();
+          const whereText = val('#stWhere');
+          const ll = whereText ? parseLatLng(whereText) : null;
+          if (whereText && !ll) { toast('The map position should look like 12.9716, 77.5946.', 'warning'); return; }
+          const store = {
+            name: val('#stName'), city: val('#stCity'), address: val('#stAddress'), phone: val('#stPhone'),
+            operating_hours: val('#stHours'), maps_url: val('#stMaps'),
+            lat: ll ? ll[0] : null, lng: ll ? ll[1] : null, is_active: $('#stShown').checked,
+          };
+          if (!store.name || !store.city || !store.address) { toast('Add the shop’s name, city and address.', 'warning'); return; }
+          if (store.maps_url && !MAPS_URL_RE.test(store.maps_url)) { toast('The Maps link must be a Google Maps link (https://maps.app.goo.gl/…).', 'warning'); return; }
+          await busy(btn, async () => {
+            await act('store.save', id, { store });
+            closeModal();
+            toast(id === 'new' ? 'Store added.' : 'Changes saved.', 'success');
+            if (id === 'new') Object.assign(state.stores, { status: store.is_active ? 'shown' : 'hidden', page: 0, q: '' });
+            renderCurrent(); refreshCounts();
+          });
+        },
+      },
+    });
+  };
+
+  ACTIONS['show-store'] = async (id, btn) => {
+    const [rowId, what] = id.split('|');
+    await busy(btn, async () => {
+      await act('store.set_shown', rowId, { shown: what === 'show' });
+      toast(what === 'show' ? 'Shown in the app.' : 'Hidden from the app.', 'success');
+      renderCurrent();
+    });
+  };
+
+  ACTIONS['delete-store'] = async (id, btn) => {
+    const r = storeRows.find((x) => x.id === id);
+    if (!r) return;
+    const ok = await confirmBox({
+      title: `Remove “${r.name}”?`,
+      message: 'It is deleted for good and disappears from the app. To take it off for now, use Hide instead.',
+      confirmLabel: 'Remove', tone: 'danger',
+    });
+    if (ok == null || ok === false) return;
+    await busy(btn, async () => {
+      await act('store.delete', id);
+      toast('Store removed.', 'success');
+      renderCurrent();
     });
   };
 
@@ -2727,7 +2851,7 @@
     ['/subscriptions', 'Subscriptions'],
     ['/lost-found', 'Lost & Found'],
     ['/pet-services', 'Pet Services'],
-    ['/pet-care/vets', 'Vet Finder'],
+    ['/stores', 'Store Finder (build 10 and later)'],
     ['/blood-bank', 'Blood Bank'],
     ['/pet-match', 'Pet Match'],
     ['/my-pet', 'My pets'],
@@ -3157,6 +3281,7 @@
     ['', 'Notifications inbox'],
     ['/home', 'Home'],
     ['/shop', 'Shop'],
+    ['/stores', 'Store Finder (build 10 and later)'],
     ['/pet-match', 'Pet Match'],
     ['/pet-care', 'Pet Care'],
     ['/blood-bank', 'Blood bank'],
@@ -3572,13 +3697,13 @@
   // Help answers: App help in the Doggy Ji chat (support_faq)
   // ════════════════════════════════════════════════════════════════════════════
   const FAQ_SECTIONS = [
-    ['pet_match', 'Pet Match'], ['blood_bank', 'Blood Bank'], ['vets', 'Vet Finder'],
+    ['pet_match', 'Pet Match'], ['blood_bank', 'Blood Bank'], ['stores', 'Store Finder'], ['vets', 'Vet Finder (builds up to 9)'],
     ['pet_services', 'Pet Services'], ['pets', 'My pets & health'], ['shop', 'Shop & orders'], ['account', 'Account'],
   ];
   // The same keys as support_faq_link_check and supportFaqLinks in the app.
   const FAQ_LINKS = [
     ['', 'No button'], ['pet_match', 'Pet Match'], ['blood_bank', 'Blood Bank'], ['blood_sos', 'Blood SOS'],
-    ['register_donor', 'Register as donor'], ['vets', 'Vet Finder'], ['pet_services', 'Pet Services'],
+    ['register_donor', 'Register as donor'], ['stores', 'Store Finder'], ['vets', 'Vet Finder (builds up to 9)'], ['pet_services', 'Pet Services'],
     ['become_provider', 'Become a provider'], ['my_bookings', 'My bookings'], ['vaccines', 'Vaccine Log'],
     ['my_pet', 'My Pet'], ['lost_found', 'Lost & Found'], ['shop', 'Shop'], ['orders', 'My Orders'],
     ['profile', 'Profile'], ['notification_settings', 'Notification Settings'],
